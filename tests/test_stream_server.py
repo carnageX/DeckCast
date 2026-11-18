@@ -7,7 +7,6 @@ conflicts).
 
 import json
 import os
-import shutil
 import socket
 import sys
 import threading
@@ -180,9 +179,10 @@ class TestStreamServer(unittest.TestCase):
 class TestCapture(unittest.TestCase):
 
     def test_start_capture_returns_none_without_ffmpeg(self):
-        if shutil.which("ffmpeg") is not None:
-            self.skipTest("ffmpeg is installed")
-        result = ss.start_capture()
+        # Force the "ffmpeg not on PATH" branch so we never spawn a real
+        # (and on CI, a runaway) ffmpeg pipeline.
+        with unittest.mock.patch("shutil.which", return_value=None):
+            result = ss.start_capture()
         self.assertIsNone(result)
 
     def test_stop_capture_when_none(self):

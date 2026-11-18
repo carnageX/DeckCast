@@ -38,7 +38,14 @@ jobs:
           pip install -vvv --no-input -r requirements.txt
 
       - name: Run tests
-        run: python tests/run_tests.py
+        timeout-minutes: 5
+        run: |
+          # Safety net: kill any stray test processes (ffmpeg/sleep) if a
+          # test hangs, so the runner is never starved of CPU/memory.
+          python tests/run_tests.py
+          status=$?
+          pkill -9 -f "ffmpeg|sleep 5" 2>/dev/null || true
+          exit $status
 
       - name: Build frontend
         run: npm run build
