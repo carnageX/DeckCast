@@ -1,0 +1,384 @@
+"""Unit tests for backend.cast_discovery.
+
+We test the pure functions (_encode_name, _decode_name) and the
+record-accumulation logic (_handle_record, _try_publish, list_devices, find)
+without ever opening a real mDNS socket.  We call the private methods
+directly on a CastBrowser instance with `_sock = None` (so _send_query is a
+no-op) and feed it synthetic mDNS packets.
+
+Note: `_handle_record` uses `name.lower()` (no trailing dot) as dict keys,
+so all test keys must have no trailing dot.
+"""
+
+import struct
+import time
+import unittest
+import sys
+import os
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import backend.cast_discovery as cd
+
+
+# ---------------------------------------------------------------------------
+# _encode_name / _decode_name
+# ---------------------------------------------------------------------------
+
+class TestNameEncoding(unittest.TestCase):
+
+    def test_encode_name(self):
+        out = cd._encode_name("cast-device._googlecast._tcp.local.")
+        expected = (
+            b"\x0b" b"cast-device"
+            b"\x0b" b"_googlecast"
+            b"\x04" b"_tcp"
+            b"\x05" b"local"
+            b"\x00"
+        )
+        self.assertEqual(out, expected)
+
+    def test_encode_name_no_trailing_dot(self):
+        out = cd._encode_name("foo")
+        self.assertEqual(out, b"\x03foo\x00")
+
+    def test_decode_name_plain(self):
+        encoded = cd._encode_name("cast-device._googlecast._tcp.local.")
+        name, _ = cd._decode_name(encoded, 0)
+        self.assertEqual(name, "cast-device._googlecast._tcp.local")
+
+    def test_decode_name_single_label(self):
+        encoded = cd._encode_name("local.")
+        name, _ = cd._decode_name(encoded, 0)
+        self.assertEqual(name, "local")
+
+    def test_decode_name_two_labels(self):
+        encoded = cd._encode_name("foo.bar.")
+        name, _ = cd._decode_name(encoded, 0)
+        self.assertEqual(name, "foo.bar")
+
+    def test_decode_name_empty(self):
+        data = b"\x00"
+        name, off = cd._decode_name(data, 0)
+        self.assertEqual(name, "")
+        self.assertEqual(off, 1)
+
+    def test_encode_decode_roundtrip(self):
+        name = "cast-device._googlecast._tcp.local."
+        encoded = cd._encode_name(name)
+        decoded, _ = cd._decode_name(encoded, 0)
+        self.assertEqual(decoded, name.rstrip("."))
+
+    def test_decode_name_with_pointer(self):
+        """Test the pointer branch of _decode_name."""
+        # Build: "ab." then a pointer to offset 0
+        # Offset 0: \x02 "ab" \x00  (5 bytes)
+        # Pointer: \xC0 \x00
+        data = b"\x02ab\x00\xC0\x00"
+        name, off = cd._decode_name(data, 4)
+        self.assertEqual(name, "ab")
+        self.assertEqual(off, 6)
+
+
+# ---------------------------------------------------------------------------
+# CastBrowser record accumulation (no socket)
+# ---------------------------------------------------------------------------
+
+class TestRecordAccumulation(unittest.TestCase):
+
+    def setUp(self):
+        self.b = cd.CastBrowser()
+        self.b._sock = None  # _send_query becomes a no-op
+        self.b._running = True
+
+    def _make_packet(self, name: str, rtype: int, rd: bytes) -> bytes:
+        """Build a minimal mDNS response packet with one answer."""
+        header = struct.pack("!6H", 0, 0x8400, 0, 1, 0, 0)
+        name_enc = cd._encode_name(name)
+        record = name_enc + struct.pack("!HHIH", rtype, 1, 120, len(rd)) + rd
+        return header + record
+
+    # -- SRV ----------------------------------------------------------------
+
+    def test_srv_record_sets_port(self):
+        key = "dev._googlecast._tcp.local"  # no trailing dot (matches code)
+        target = "cast1._googlecast._tcp.local."
+        rd = struct.pack("!HHH", 0, 0, 8009) + cd._encode_name(target)
+        packet = self._make_packet(key, 33, rd)
+
+        self.b._handle_packet(packet)
+        self.assertEqual(self.b._srv_ports[key], 8009)
+
+    def test_srv_record_short_rd_ignored(self):
+        key = "dev._googlecast._tcp.local"
+        rd = struct.pack("!HH", 0, 0)  # only 4 bytes, needs 6
+        packet = self._make_packet(key, 33, rd)
+
+        self.b._handle_packet(packet)
+        self.assertNotIn(key, self.b._srv_ports)
+
+    # -- TXT ----------------------------------------------------------------
+
+    def test_txt_record_parses_fn_and_md(self):
+        key = "dev._googlecast._tcp.local"
+        pairs = [b"fn=My Cast", b"md=Chromecast"]
+        rd = b"".join(bytes([len(p)]) + p for p in pairs)
+        packet = self._make_packet(key, 16, rd)
+
+        self.b._handle_packet(packet)
+        self.assertEqual(self.b._txt[key]["fn"], "My Cast")
+        self.assertEqual(self.b._txt[key]["md"], "Chromecast")
+
+    def test_txt_record_with_no_equals(self):
+        key = "dev._googlecast._tcp.local"
+        rd = bytes([1]) + b"x"   # 1-char value, no '='
+        packet = self._make_packet(key, 16, rd)
+
+        self.b._handle_packet(packet)
+        self.assertIn(key, self.b._txt)
+        self.assertEqual(len(self.b._txt[key]), 0)
+
+    def test_txt_record_multiple_values_same_key(self):
+        key = "dev._googlecast._tcp.local"
+        rd = b"".join([
+            bytes([2]) + b"f1",
+            bytes([2]) + b"f2",
+        ])
+        packet = self._make_packet(key, 16, rd)
+
+        self.b._handle_packet(packet)
+        # No '=' so nothing parsed, but key should exist
+        self.assertIn(key, self.b._txt)
+
+    # -- A record ------------------------------------------------------------
+
+    def test_a_record_sets_addr(self):
+        key = "dev._googlecast._tcp.local"
+        rd = bytes([192, 168, 1, 42])
+        packet = self._make_packet(key, 1, rd)
+
+        self.b._handle_packet(packet)
+        self.assertEqual(self.b._addrs[key], "192.168.1.42")
+
+    def test_a_record_wrong_length_ignored(self):
+        key = "dev._googlecast._tcp.local"
+        rd = bytes([1, 2, 3])  # 3 bytes, not 4
+        packet = self._make_packet(key, 1, rd)
+
+        self.b._handle_packet(packet)
+        self.assertNotIn(key, self.b._addrs)
+
+    # -- _try_publish --------------------------------------------------------
+
+    def test_try_publish_no_addr_no_device(self):
+        self.b._srv_ports["k"] = 8009
+        self.b._txt["k"] = {"fn": "test"}
+        self.b._try_publish("k", "k")
+        self.assertNotIn("k", self.b._devices)
+
+    def test_try_publish_all_records_creates_device(self):
+        key = "dev._googlecast._tcp.local"
+        self.b._srv_ports[key] = 8009
+        self.b._txt[key] = {"fn": "Living Room", "md": "Chromecast"}
+        self.b._addrs[key] = "10.0.0.1"
+
+        self.b._try_publish(key, key)
+        self.assertIn(key, self.b._devices)
+        d = self.b._devices[key]
+        self.assertEqual(d.host, "10.0.0.1")
+        self.assertEqual(d.port, 8009)
+        self.assertEqual(d.friendly_name, "Living Room")
+        self.assertEqual(d.model, "Chromecast")
+        self.assertEqual(d.name, "dev")
+
+    def test_try_publish_updates_existing_device(self):
+        key = "dev._googlecast._tcp.local"
+        self.b._srv_ports[key] = 8009
+        self.b._txt[key] = {"fn": "Old Name"}
+        self.b._addrs[key] = "10.0.0.1"
+        self.b._try_publish(key, key)
+
+        self.b._txt[key] = {"fn": "New Name"}
+        self.b._addrs[key] = "10.0.0.2"
+        old_seen = self.b._devices[key].seen_at
+        self.b._try_publish(key, key)
+
+        d = self.b._devices[key]
+        self.assertEqual(d.friendly_name, "New Name")
+        self.assertEqual(d.host, "10.0.0.2")
+        self.assertGreaterEqual(d.seen_at, old_seen)
+
+    def test_try_publish_default_friendly_name(self):
+        key = "mydevice._googlecast._tcp.local"
+        self.b._srv_ports[key] = 8009
+        self.b._txt[key] = {}
+        self.b._addrs[key] = "10.0.0.5"
+
+        self.b._try_publish(key, key)
+        d = self.b._devices[key]
+        self.assertEqual(d.friendly_name, "mydevice")
+
+    def test_try_publish_default_port(self):
+        key = "dev._googlecast._tcp.local"
+        self.b._txt[key] = {}
+        self.b._addrs[key] = "10.0.0.9"
+        self.b._try_publish(key, key)
+        d = self.b._devices[key]
+        self.assertEqual(d.port, 8009)
+
+    # -- list_devices / find -------------------------------------------------
+
+    def test_list_devices_returns_values(self):
+        key = "dev._googlecast._tcp.local"
+        self.b._srv_ports[key] = 8009
+        self.b._txt[key] = {"fn": "Test"}
+        self.b._addrs[key] = "1.2.3.4"
+        self.b._try_publish(key, key)
+
+        devices = self.b.list_devices()
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0].friendly_name, "Test")
+
+    def test_list_devices_prunes_stale(self):
+        key = "old._googlecast._tcp.local"
+        self.b._srv_ports[key] = 8009
+        self.b._txt[key] = {"fn": "Old"}
+        self.b._addrs[key] = "1.1.1.1"
+        self.b._try_publish(key, key)
+
+        self.b._devices[key].seen_at = time.monotonic() - 10.0
+        devices = self.b.list_devices()
+        self.assertEqual(len(devices), 0)
+
+    def test_find_by_friendly_name(self):
+        key = "dev._googlecast._tcp.local"
+        self.b._srv_ports[key] = 8009
+        self.b._txt[key] = {"fn": "Kitchen"}
+        self.b._addrs[key] = "2.2.2.2"
+        self.b._try_publish(key, key)
+
+        d = self.b.find("Kitchen")
+        self.assertIsNotNone(d)
+        self.assertEqual(d.host, "2.2.2.2")
+
+    def test_find_by_name(self):
+        key = "dev._googlecast._tcp.local"
+        self.b._srv_ports[key] = 8009
+        self.b._txt[key] = {"fn": "Kitchen"}
+        self.b._addrs[key] = "2.2.2.2"
+        self.b._try_publish(key, key)
+
+        d = self.b.find("dev")
+        self.assertIsNotNone(d)
+
+    def test_find_by_full_name(self):
+        key = "dev._googlecast._tcp.local"
+        self.b._srv_ports[key] = 8009
+        self.b._txt[key] = {"fn": "Kitchen"}
+        self.b._addrs[key] = "2.2.2.2"
+        self.b._try_publish(key, key)
+
+        d = self.b.find(key)
+        self.assertIsNotNone(d)
+
+    def test_find_not_found(self):
+        self.assertIsNone(self.b.find("nonexistent"))
+
+    # -- PTR record ----------------------------------------------------------
+
+    def test_ptr_record_does_not_crash(self):
+        target = "dev._googlecast._tcp.local."
+        rd = cd._encode_name(target)
+        key = "cast-device._googlecast._tcp.local"
+        packet = self._make_packet(key, 12, rd)
+
+        self.b._handle_packet(packet)
+
+    # -- short/invalid packets -----------------------------------------------
+
+    def test_short_packet_ignored(self):
+        self.b._handle_packet(b"\x00" * 5)
+        self.assertEqual(len(self.b.list_devices()), 0)
+
+    def test_empty_answer_section(self):
+        header = struct.pack("!6H", 0, 0x8400, 0, 0, 0, 0)
+        self.b._handle_packet(header)
+        self.assertEqual(len(self.b.list_devices()), 0)
+
+    def test_malformed_record_does_not_crash(self):
+        header = struct.pack("!6H", 0, 0x8400, 0, 1, 0, 0)
+        # A name that's just a null byte
+        packet = header + b"\x00"
+        self.b._handle_packet(packet)
+
+    # -- CastDevice __str__ ---------------------------------------------------
+
+    def test_device_str_with_friendly(self):
+        d = cd.CastDevice(
+            name="dev", full_name="dev._googlecast._tcp.local.",
+            host="1.2.3.4", port=8009, model="Chromecast",
+            friendly_name="My Cast",
+        )
+        self.assertEqual(str(d), "My Cast (1.2.3.4:8009)")
+
+    def test_device_str_without_friendly(self):
+        d = cd.CastDevice(
+            name="dev", full_name="dev._googlecast._tcp.local.",
+            host="1.2.3.4",
+        )
+        self.assertEqual(str(d), "dev (1.2.3.4:8009)")
+
+
+# ---------------------------------------------------------------------------
+# _skip_record
+# ---------------------------------------------------------------------------
+
+class TestSkipRecord(unittest.TestCase):
+
+    def test_skip_record(self):
+        key = "dev._googlecast._tcp.local"
+        rd = bytes([1, 2, 3, 4])
+        name_enc = cd._encode_name(key)
+        record = name_enc + struct.pack("!HHIH", 1, 1, 120, 4) + rd
+        result = cd._skip_record(record, 0)
+        self.assertEqual(result, len(record))
+
+    def test_skip_record_short(self):
+        data = cd._encode_name("a.b.c.")
+        result = cd._skip_record(data, 0)
+        self.assertGreaterEqual(result, 0)
+
+
+# ---------------------------------------------------------------------------
+# CastBrowser lifecycle (mock socket)
+# ---------------------------------------------------------------------------
+
+class TestBrowserLifecycle(unittest.IsolatedAsyncioTestCase):
+
+    async def test_stop_clears_devices(self):
+        b = cd.CastBrowser()
+        key = "dev._googlecast._tcp.local"
+        b._addrs[key] = "1.2.3.4"
+        b._srv_ports[key] = 8009
+        b._txt[key] = {"fn": "test"}
+        b._try_publish(key, key)
+        self.assertEqual(len(b._devices), 1)
+
+        # stop() should clear devices
+        b._running = False
+        b._read_task = None
+        b._sock = None
+        await b.stop()
+        self.assertEqual(len(b._devices), 0)
+
+    async def test_start_stop_cycle(self):
+        b = cd.CastBrowser()
+        # Can't really test start() without a real socket,
+        # but we can verify the attributes
+        self.assertFalse(b._running)
+        self.assertIsNone(b._sock)
+        self.assertIsNone(b._read_task)
+
+
+if __name__ == "__main__":
+    unittest.main()

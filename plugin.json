@@ -1,0 +1,11 @@
+{
+  "name": "DeckCast",
+  "author": "MTS",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["chromecast", "cast", "screen", "mirror"],
+    "description": "Cast your Steam Deck screen (and audio) to a standard Chromecast by implementing the CASTv2 protocol.",
+    "image": "https://opengraph.githubassets.com/1/SteamDeckHomebrew/PluginLoader"
+  }
+}

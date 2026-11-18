@@ -1,0 +1,86 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run tests
+        run: python tests/run_tests.py
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Package plugin
+        id: package
+        run: |
+          python build.py --skip-tests
+          VERSION=$(python -c "import json; print(json.load(open('package.json'))['version'])")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "zip_path=dist/deckcast-${VERSION}.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Show zip contents
+        run: |
+          ZIP="dist/deckcast-${{ steps.package.outputs.version }}.zip"
+          python -c "import zipfile; zf=zipfile.ZipFile('${ZIP}'); [print(i.filename) for i in zf.infolist()]"
+
+      # Create a GitHub Release only when this runs on a push to main (not on PRs)
+      - name: Create Release & upload artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ steps.package.outputs.version }}"
+          ZIP="dist/deckcast-${VERSION}.zip"
+          TAG="v${VERSION}"
+
+          # Create or update the release (idempotent)
+          if gh release view "${TAG}" > /dev/null 2>&1; then
+            gh release delete "${TAG}" --yes 2>/dev/null || true
+          fi
+          gh release create "${TAG}" \
+            --title "DeckCast v${VERSION}" \
+            --notes "Automated release built from \`${GITHUB_SHA}\` on $(date -u +%Y-%m-%d)." \
+            "${ZIP}"
+
+          echo "Release v${VERSION} created."
+
+      # For PRs, upload the zip as a workflow artifact so it can be downloaded
+      - name: Upload artifact (PR)
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: deckcast-plugin
+          path: dist/deckcast-${{ steps.package.outputs.version }}.zip
