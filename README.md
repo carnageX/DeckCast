@@ -22,7 +22,7 @@ So this plugin:
 - serves it on a small threaded HTTP server bound to `0.0.0.0:8069/live`;
 - tells the receiver to `load` that URL as a `LIVE` stream, then `play`.
 
-### Using
+## Install & Usage
 
 1. **Install the plugin.** Open Decky Loader on the Deck, go to *Install Plugin*, and either paste this repo's URL or upload the release zip from the GitHub Releases page.
 2. **Open the plugin.** Go to *Settings → Plugins* and tap **DeckCast**.
