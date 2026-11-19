@@ -244,7 +244,9 @@ jobs:
           # 'build' (PRs / non-released branches) so artifacts stay
           # distinguishable in the Actions UI.
           name: deckcast-plugin-${{ steps.tag.outputs.tag || 'build' }}
-          # Use the tag-named zip when a release was created (prerelease reads
-          # -pre.N, stable reads plain), else fall back to the base-named zip.
-          path: dist/deckcast-${{ steps.release.outputs.asset_zip != '' && (steps.tag.outputs.tag + '.zip') || (steps.package.outputs.base_version + '.zip') }}
+          # asset_zip is the FULL path to the tag-named zip (set by Create
+          # Release).  Actions expressions can't concat strings, so we reference
+          # the output directly; when no release was created (PR / skipped
+          # branch) it's empty and we fall back to the base-named zip.
+          path: ${{ steps.release.outputs.asset_zip || format('dist/deckcast-{0}.zip', steps.package.outputs.base_version) }}
           if-no-files-found: warn
