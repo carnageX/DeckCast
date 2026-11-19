@@ -160,6 +160,7 @@ jobs:
       # Rolled-up commit messages from git log (last release -> now).
       # -------------------------------------------------------------------
       - name: Create Release
+        id: release
         if: steps.tag.outputs.tag != ''
         timeout-minutes: 3
         env:
@@ -167,12 +168,21 @@ jobs:
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
           BASE="${{ steps.package.outputs.base_version }}"
-          ZIP="dist/deckcast-${BASE}.zip"
+          SRC_ZIP="dist/deckcast-${BASE}.zip"
 
           # A prerelease tag has a "-pre.N" suffix; a stable one does not.
           IS_PRERELEASE="$([[ "$TAG" == *"-pre."* ]] && echo true || echo false)"
 
+          # Name the shipped asset after the RELEASE tag so a prerelease reads
+          # deckcast-0.1.0-pre.1.zip and the stable reads deckcast-0.1.0.zip —
+          # they no longer collide. (build.py produces the base-named zip; we
+          # just copy it to the tag-named one for the release.)
+          ZIP="dist/deckcast-${TAG}.zip"
+          cp "${SRC_ZIP}" "${ZIP}"
+          echo "asset_zip=${ZIP}" >> "$GITHUB_OUTPUT"
+
           echo "=== creating release ${TAG} (prerelease=${IS_PRERELEASE}) ==="
+          echo "=== asset: ${SRC_ZIP} -> ${ZIP} ==="
 
           # Rolled-up commit messages: everything since the last release tag.
           # Fall back to the whole history if there is no earlier tag.
@@ -234,5 +244,7 @@ jobs:
           # 'build' (PRs / non-released branches) so artifacts stay
           # distinguishable in the Actions UI.
           name: deckcast-plugin-${{ steps.tag.outputs.tag || 'build' }}
-          path: dist/deckcast-${{ steps.package.outputs.base_version }}.zip
+          # Use the tag-named zip when a release was created (prerelease reads
+          # -pre.N, stable reads plain), else fall back to the base-named zip.
+          path: dist/deckcast-${{ steps.release.outputs.asset_zip != '' && (steps.tag.outputs.tag + '.zip') || (steps.package.outputs.base_version + '.zip') }}
           if-no-files-found: warn

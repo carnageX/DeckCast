@@ -82,6 +82,18 @@ class WorkflowStructure(unittest.TestCase):
         rel = next(s for s in steps if s.get("name") == "Create Release")
         self.assertIn("gh release create", rel["run"])
 
+    def test_asset_named_after_release_tag(self):
+        # The shipped asset must be named after the RELEASE TAG so a prerelease
+        # reads deckcast-0.1.0-pre.1.zip and the stable reads
+        # deckcast-0.1.0.zip (they must not collide).  The Create Release step
+        # copies the base-named zip to the tag-named one before attaching.
+        steps = self.data["jobs"]["build-and-release"]["steps"]
+        rel = next(s for s in steps if s.get("name") == "Create Release")
+        self.assertIn("deckcast-${TAG}.zip", rel["run"],
+                      "Create Release does not name the asset after the release tag")
+        self.assertIn("cp ", rel["run"],
+                      "Create Release should copy the base-named zip to the tag-named one")
+
 
 if __name__ == "__main__":
     unittest.main()

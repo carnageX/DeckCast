@@ -6,3 +6,5 @@ __pycache__
 .env
 .venv
 build
+# Ad-hoc debug helpers (Deck-side diagnostics) — keep out of the repo
+deckcast-*.sh
