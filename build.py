@@ -88,6 +88,17 @@ def package_zip(version: str, output_dir: Path) -> Path:
         # one with an explicit empty remote_binary list (cleaner than reusing
         # the repo's npm package.json, which Decky doesn't need and we don't
         # want its dev-dependencies sitting in the plugin folder).
+        #
+        # "type": "module" is REQUIRED, not optional. Decky's backend reads the
+        # plugin's package.json to pick the frontend load_type. When "type" is
+        # absent it defaults our dist/index.js to the LEGACY_EVAL_IIFE path,
+        # which evaluates the file in a non-module scope where the top-level
+        # `export { index as default };` is a syntax error ->
+        #   "SyntaxError: Unexpected token 'export'"  (PluginLoader.importReactPlugin)
+        # Setting "type": "module" makes the loader use the ESMODULE_V1 path
+        # (dynamic import() + plugin_exports.default()), which is exactly the
+        # shape our @decky/rollup ESM bundle has. Omitting this is the root
+        # cause of the frontend load failure; keep it in the shipped package.json.
         zf.writestr(
             "deckcast/package.json",
             json.dumps(
@@ -95,6 +106,7 @@ def package_zip(version: str, output_dir: Path) -> Path:
                     "name": "deckcast",
                     "version": version,
                     "description": "Cast your Steam Deck screen to a standard Chromecast",
+                    "type": "module",
                     "remote_binary": [],
                 },
                 indent=2,

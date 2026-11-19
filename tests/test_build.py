@@ -107,6 +107,24 @@ class TestPackaging(unittest.TestCase):
             "'No Remote Binaries to Download' success path",
         )
 
+    def test_package_json_declares_es_module(self):
+        """CRITICAL (frontend load): Decky reads the plugin's package.json to
+        pick the frontend load_type.  Without "type": "module" it defaults the
+        ESM dist/index.js to the LEGACY_EVAL_IIFE path, which evaluates it in a
+        non-module scope and the top-level `export { index as default }` becomes
+        a syntax error -> "SyntaxError: Unexpected token 'export'" thrown at
+        PluginLoader.importReactPlugin.  Locking this in so the packaging step
+        can never silently drop it again.
+        """
+        data = json.loads(self.zf.read("deckcast/package.json"))
+        self.assertEqual(
+            data.get("type"),
+            "module",
+            "package.json must declare \"type\": \"module\" so Decky uses the "
+            "ESMODULE_V1 load path (import()) for the ESM bundle. Without it "
+            "the loader falls back to legacy IIFE eval and chokes on `export`.",
+        )
+
     def test_plugin_json_valid_and_named(self):
         data = json.loads(self.zf.read("deckcast/plugin.json"))
         self.assertEqual(data.get("name"), "DeckCast")
