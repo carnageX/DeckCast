@@ -40,10 +40,15 @@ import pathlib
 
 # Decky sets these for us; if they're missing (e.g. when running locally)
 # fall back to sensible defaults so the plugin still works under `python main.py`.
+#
+# Only the plugin ROOT goes on sys.path (not backend/ itself): `backend` must
+# be imported as a proper package (`import backend.cast_session`) so the
+# relative import inside cast_session.py resolves. Putting backend/ directly
+# on the path would let those modules be loaded under two identities and break
+# the relative import under Decky.
 PLUGIN_DIR = str(pathlib.Path(__file__).parent.resolve())
-for path in (PLUGIN_DIR, PLUGIN_DIR + "/backend"):
-    if path not in sys.path:
-        sys.path.insert(0, path)
+if PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, PLUGIN_DIR)
 
 try:
     import decky
