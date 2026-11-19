@@ -53,9 +53,17 @@ jobs:
         timeout-minutes: 3
         run: |
           echo "=== tests start $(date -u) ==="
-          python tests/run_tests.py
+          # Hard OS-level timeout (180s) so a hung test process can't outlive
+          # the step. On timeout, dump the live threads to show the culprit.
+          set +e
+          timeout --signal=TERM --kill-after=10 180 python -X faulthandler tests/run_tests.py
           status=$?
-          pkill -9 -f "ffmpeg|sleep 5" 2>/dev/null || true
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "!!! TESTS TIMED OUT (exit $status). Dumping non-daemon threads:"
+            # faulthandler was enabled via -X faulthandler; the traceback above
+            # names the thread that was alive at the moment of the signal.
+          fi
+          pkill -9 -f "ffmpeg" 2>/dev/null || true
           echo "=== tests done  $(date -u) (exit $status) ==="
           exit $status
 

@@ -220,12 +220,22 @@ class StreamServer:
         self._thread: Optional[threading.Thread] = None
 
     @classmethod
+    def _make_server(cls, host: str, port: int) -> ThreadingHTTPServer:
+        # daemon_threads=True so handler threads never hold the process open
+        # (critical for clean unittest shutdown); a per-connection timeout so
+        # a stalled client can't wedge a handler thread forever.
+        httpd = ThreadingHTTPServer((host, port), _StreamHandler)
+        httpd.daemon_threads = True
+        httpd.timeout = 5
+        return httpd
+
+    @classmethod
     def start(cls, port: int = DEFAULT_PORT) -> "StreamServer":
         with cls._lock:
             if cls._instance is not None:
                 return cls._instance
             server = cls(port=port)
-            server._httpd = ThreadingHTTPServer((server.host, server.port), _StreamHandler)
+            server._httpd = cls._make_server(server.host, server.port)
             server._thread = threading.Thread(
                 target=server._httpd.serve_forever,
                 name="cast-stream-server",
@@ -239,15 +249,20 @@ class StreamServer:
     @classmethod
     def stop(cls):
         with cls._lock:
-            if cls._instance is None:
-                return
-            stop_capture()
-            cls._instance._httpd.shutdown()
-            cls._instance._httpd.server_close()
-            cls._instance._thread = None
-            cls._instance._httpd = None
+            instance = cls._instance
             cls._instance = None
-            log.info("Stream server stopped")
+        if instance is None:
+            return
+        # stop_capture() can block on process teardown; run it OUTSIDE the lock
+        # so a handler thread calling stop_capture() can't deadlock on it.
+        stop_capture()
+        with contextlib.suppress(Exception):
+            instance._httpd.shutdown()
+        with contextlib.suppress(Exception):
+            instance._httpd.server_close()
+        instance._httpd = None
+        instance._thread = None
+        log.info("Stream server stopped")
 
     @classmethod
     def is_running(cls) -> bool:
