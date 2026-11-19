@@ -133,10 +133,27 @@ def stop_capture():
     if proc is None:
         return
     _StreamHandler.stream_proc = None
-    with contextlib.suppress(Exception):
-        os.killpg(os.getpgid(proc.pid), 9)
+
+    # Only kill the whole process GROUP if this process has its OWN group
+    # (start_capture() launches the real pipeline with start_new_session=True
+    # so it does).  killpg() on a pgid that equals our OWN group would SIGKILL
+    # the calling process and every sibling — which is exactly how a test's
+    # fake `sleep` process used to take the runner down with it.  Guarded by a
+    # pgid comparison so we can never signal ourselves.
+    try:
+        if proc.pid is not None and os.getpgid(proc.pid) != os.getpgrp():
+            os.killpg(os.getpgid(proc.pid), 9)
+    except Exception:
+        with contextlib.suppress(Exception):
+            proc.kill()
+
     with contextlib.suppress(Exception):
         proc.wait(timeout=3)
+    # Belt and braces: if it's somehow still alive, kill it directly.
+    with contextlib.suppress(Exception):
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
     log.info("Capture pipeline stopped")
 
 
