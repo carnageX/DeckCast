@@ -141,7 +141,7 @@ tests/
   test_stream_server.py    # HTTP server, ffmpeg pipeline (mocked)
   test_integration.py      # end-to-end with a stub Decky API
 .github/workflows/
-  build-release.yml        # CI: build + test + release on push to main
+  build-release.yml        # CI: build + test + release (main -> stable, feat/fix -> pre, PR -> artifact)
 ```
 
 ---
@@ -180,10 +180,19 @@ Skip the test step with `--skip-tests`, or override the version with `--version 
 
 ### Continuous integration / release
 
-A GitHub Action (`.github/workflows/build-release.yml`) runs on every push to `main` and on pull requests:
+A GitHub Action (`.github/workflows/build-release.yml`) builds and tests on every relevant push and pull request, and **releases only after the tests pass**. The version is read from `package.json` (single source of truth). Three lanes:
 
-- **On a PR**: installs deps, runs the test suite, builds, packages, and uploads the zip as a **workflow artifact** you can download from the Actions tab.
-- **On a push to `main`**: does the same, then creates (or replaces) a **GitHub Release** tagged `v<version>` with the zip attached.
+| Trigger | Result |
+|---|---|
+| **PR to `main`** | build + test + package → zip uploaded as a **workflow artifact** (no tag, no release). |
+| **Push to `feat/*` or `fix/*`** | → **pre-release** `v<base>-pre.<N>` (orange badge on GitHub). `<N>` auto-increments per base version — no manual bump. |
+| **Push to `main`** | → **stable release** `v<base>` (the `package.json` version, which you bump in a commit). |
+
+**How versions increment (Model A):**
+
+- **Stable (main):** you choose the number. Bump `package.json` in the PR/commit (e.g. `0.1.0 → 0.2.0` for a new feature, `0.1.0 → 0.1.1` for a fix) and merge. The CI ships exactly that number as `v0.2.0`. This is the *only* manual versioning step.
+- **Pre-release (feature branch):** fully automatic. CI takes the *current* `package.json` base and appends `-pre.1`, `-pre.2`, … so an unstable build sorts *below* the stable it will become (`0.2.0-pre.3 < 0.2.0`). You never hand-edit a prerelease number.
+- **Rolled-up notes:** each release's notes list the commit messages since the previous release (`git log <last>..HEAD`, merges excluded).
 
 No extra secrets are needed — `GITHUB_TOKEN` is provided automatically for the current repository.
 

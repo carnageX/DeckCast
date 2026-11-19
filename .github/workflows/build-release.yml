@@ -1,8 +1,21 @@
 name: Build & Release
 
+# Model A (confirmed with the maintainer):
+#
+#   * push to main            -> STABLE release   v{package.json version}
+#                                 (maintainer bumps the version in a commit)
+#   * push to feat/* or fix/* -> PRERELEASE       v{base}-pre.{N}
+#                                 (N auto-increments per base; never bumps the
+#                                 major/minor/patch digits by hand)
+#   * open pull_request       -> build + artifact only (no tag, no release),
+#                                 so reviewers can grab the zip
+#
+# Releases are created ONLY after tests pass (they run first and gate the
+# release step).
+
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/*", "fix/*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -13,11 +26,15 @@ permissions:
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
-    timeout-minutes: 10   # must be > sum of the most likely critical path steps
+    timeout-minutes: 10
 
     steps:
-      - name: Checkout
+      - name: Checkout (full history for release notes)
         uses: actions/checkout@v4
+        with:
+          # Full history so `git log ${LAST_TAG}..HEAD` can list the rolled-up
+          # commit messages for the release notes.
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -80,43 +97,142 @@ jobs:
         run: |
           echo "=== package start $(date -u) ==="
           python build.py --skip-tests
-          VERSION=$(python -c "import json; print(json.load(open('package.json'))['version'])")
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "zip_path=dist/deckcast-${VERSION}.zip" >> "$GITHUB_OUTPUT"
+          BASE=$(python -c "import json; print(json.load(open('package.json'))['version'])")
+          echo "base_version=${BASE}" >> "$GITHUB_OUTPUT"
           echo "=== package done $(date -u) ==="
+
+      # -------------------------------------------------------------------
+      # Resolve the RELEASE tag.
+      #
+      #   * main (push)           -> stable   : v{base}
+      #   * feat/* or fix/* (push)-> prerelease: v{base}-pre.{N}
+      #   * pull_request          -> no release (artifact only), tag = "-"
+      #
+      # The resolver (scripts/version.py) is pure and unit-tested; this step
+      # only feeds it the existing tag list from `gh release list`.
+      # -------------------------------------------------------------------
+      - name: Resolve release tag
+        id: tag
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BASE="${{ steps.package.outputs.base_version }}"
+          EVENT="${{ github.event_name }}"
+          REF="${{ github.ref_name }}"
+
+          IS_PR="$([ "$EVENT" = "pull_request" ] && echo true || echo false)"
+          IS_MAIN="$([ "$REF" = "main" ] && echo true || echo false)"
+          IS_FEAT="$([[ "$REF" == feat/* || "$REF" == fix/* ]] && echo true || echo false)"
+
+          echo "lane inputs: event=${EVENT} ref=${REF} base=${BASE}"
+
+          if [ "$IS_PR" = "true" ]; then
+            TAG=""
+          elif [ "$IS_MAIN" = "true" ]; then
+            TAG=$(python scripts/version.py stable --base "$BASE")
+          elif [ "$IS_FEAT" = "true" ]; then
+            EXISTING=$(gh release list --limit 200 --json tagName,isPrerelease \
+              | python -c "import sys,json; [print(r['tagName']) for r in json.load(sys.stdin)]")
+            TAG=$(python scripts/version.py pre --base "$BASE" --existing $EXISTING)
+          else
+            echo "::warning::No release lane matched (event=${EVENT}, ref=${REF}). Skipping release."
+            TAG=""
+          fi
+
+          echo "resolved TAG='${TAG}'"
+          if [ -n "$TAG" ]; then
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          fi
+          # The zip is named after the BASE version (not the release tag), so
+          # a stable 0.2.0 and its prereleases 0.2.0-pre.N all share one
+          # artifact name and don't collide on the disk.
+          echo "zip_path=dist/deckcast-${BASE}.zip" >> "$GITHUB_OUTPUT"
 
       - name: Show zip contents
         timeout-minutes: 1
         run: |
-          ZIP="dist/deckcast-${{ steps.package.outputs.version }}.zip"
+          ZIP="dist/deckcast-${{ steps.package.outputs.base_version }}.zip"
           python -c "import zipfile; zf=zipfile.ZipFile('${ZIP}'); [print(i.filename) for i in zf.infolist()]"
 
-      # --- Release / artifact (only for push to main or PR) ---------------------
-
-      - name: Create Release & upload artifact
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      # -------------------------------------------------------------------
+      # Create the release (only when a tag was resolved AND tests passed).
+      # Rolled-up commit messages from git log (last release -> now).
+      # -------------------------------------------------------------------
+      - name: Create Release
+        if: steps.tag.outputs.tag != ''
         timeout-minutes: 3
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${{ steps.package.outputs.version }}"
-          ZIP="dist/deckcast-${VERSION}.zip"
-          TAG="v${VERSION}"
+          TAG="${{ steps.tag.outputs.tag }}"
+          BASE="${{ steps.package.outputs.base_version }}"
+          ZIP="dist/deckcast-${BASE}.zip"
 
+          # A prerelease tag has a "-pre.N" suffix; a stable one does not.
+          IS_PRERELEASE="$([[ "$TAG" == *"-pre."* ]] && echo true || echo false)"
+
+          echo "=== creating release ${TAG} (prerelease=${IS_PRERELEASE}) ==="
+
+          # Rolled-up commit messages: everything since the last release tag.
+          # Fall back to the whole history if there is no earlier tag.
+          LAST_TAG=$(git tag --sort=-v:refname | head -n1 || true)
+          if [ -n "$LAST_TAG" ] && [ "$LAST_TAG" != "$TAG" ]; then
+            RANGE="${LAST_TAG}..HEAD"
+          else
+            RANGE="HEAD"
+          fi
+          echo "=== release notes range: ${RANGE} ==="
+
+          # Pretty-print the commits (subject lines), no-merges so the bump
+          # commit itself does not pollute the list.
+          NOTES=$(git log --no-merges --pretty='- %s (%h)' "$RANGE" | head -n 200)
+
+          {
+            echo "Built from \`$GITHUB_SHA\` on $(date -u +%Y-%m-%d)."
+            echo
+            echo "## Changes"
+            echo
+            if [ -n "$NOTES" ]; then
+              echo "$NOTES"
+            else
+              echo "_(no new commits in range — this release re-packages the latest build)_"
+            fi
+          } > release_notes.md
+
+          # Create (or replace, if the tag already exists from a re-run).
           if gh release view "${TAG}" > /dev/null 2>&1; then
+            echo "tag ${TAG} exists — deleting before re-creating"
             gh release delete "${TAG}" --yes 2>/dev/null || true
           fi
-          gh release create "${TAG}" \
-            --title "DeckCast v${VERSION}" \
-            --notes "Automated release built from \`${GITHUB_SHA}\` on $(date -u +%Y-%m-%d)." \
-            "${ZIP}"
 
-          echo "Release v${VERSION} created."
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            gh release create "${TAG}" \
+              --title "DeckCast ${TAG} (pre-release)" \
+              --prerelease \
+              --notes-file release_notes.md \
+              "${ZIP}"
+          else
+            gh release create "${TAG}" \
+              --title "DeckCast ${TAG}" \
+              --notes-file release_notes.md \
+              "${ZIP}"
+          fi
 
-      - name: Upload artifact (PR)
-        if: github.event_name == 'pull_request'
+          echo "Release ${TAG} created."
+
+      # -------------------------------------------------------------------
+      # Always upload an artifact (even for PRs and feature branches) so the
+      # zip is downloadable from the Actions UI.
+      # -------------------------------------------------------------------
+      - name: Upload artifact
+        if: always() && steps.package.outputs.base_version != ''
         timeout-minutes: 2
         uses: actions/upload-artifact@v4
         with:
-          name: deckcast-plugin
-          path: dist/deckcast-${{ steps.package.outputs.version }}.zip
+          # Name the artifact after the release tag when one was created, else
+          # 'build' (PRs / non-released branches) so artifacts stay
+          # distinguishable in the Actions UI.
+          name: deckcast-plugin-${{ steps.tag.outputs.tag || 'build' }}
+          path: dist/deckcast-${{ steps.package.outputs.base_version }}.zip
+          if-no-files-found: warn
