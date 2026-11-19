@@ -13,6 +13,7 @@ Steps:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import shutil
@@ -79,6 +80,28 @@ def package_zip(version: str, output_dir: Path) -> Path:
     ]
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        # Decky's installer (plugin_loader/browser.py) checks for a package.json
+        # in the extracted plugin folder. If the file is ABSENT, that check
+        # returns False and the whole install is aborted with
+        # "Could not download remote binaries" - even though we have no remote
+        # binaries. So we must always ship a package.json. We write a minimal
+        # one with an explicit empty remote_binary list (cleaner than reusing
+        # the repo's npm package.json, which Decky doesn't need and we don't
+        # want its dev-dependencies sitting in the plugin folder).
+        zf.writestr(
+            "deckcast/package.json",
+            json.dumps(
+                {
+                    "name": "deckcast",
+                    "version": version,
+                    "description": "Cast your Steam Deck screen to a standard Chromecast",
+                    "remote_binary": [],
+                },
+                indent=2,
+            )
+            + "\n",
+        )
+
         # Add individual files
         for rel in include_files:
             abs_path = PROJECT_ROOT / rel
