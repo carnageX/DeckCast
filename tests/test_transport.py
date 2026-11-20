@@ -362,29 +362,61 @@ class TestReadLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0]["type"], "hello")
 
-    async def test_unknown_message_type(self):
-        """A 0x02 first byte should be in the 'unknown' branch, then stop cleanly."""
+    async def test_unknown_message_type_stops_loop(self):
+        """A truly unknown first byte (e.g. 0x03) should stop the loop cleanly."""
         t = ct.CastTransport("127.0.0.1", 8009, timeout=1.0)
         t._writer = unittest.mock.AsyncMock()
 
-        calls = []
         async def readexactly(n):
-            calls.append(n)
             if n == 1:
-                # First call: return the unknown byte; second call: end the stream
-                if len([c for c in calls if c == 1]) == 1:
-                    return b"\x02"
-                raise asyncio.IncompleteReadError(b"", 1)
-            raise asyncio.IncompleteReadError(b"", 1)
+                return b"\x03"
+            raise asyncio.IncompleteReadError(b"", n)
         mock_reader = unittest.mock.AsyncMock()
         mock_reader.readexactly = readexactly
         t._reader = mock_reader
 
         task = asyncio.ensure_future(t._read_loop())
         await asyncio.sleep(0.05)
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        self.assertTrue(task.done())  # loop exited on its own
+
+    async def test_raw_message_type_02_skips_payload(self):
+        """A 0x02 raw message should be read (4-byte length + payload) without error,
+        and the loop should continue to the next message."""
+        t = ct.CastTransport("127.0.0.1", 8009, timeout=1.0)
+        t._writer = unittest.mock.AsyncMock()
+
+        # Build a 0x02 raw message: type(1) + length(4) + payload
+        raw_payload = b"\xde\xad\xbe\xef" * 4
+        raw_msg = b"\x02" + (len(raw_payload)).to_bytes(4, "big") + raw_payload
+
+        # Followed by a normal application message so we can confirm the loop continued
+        body = json.dumps({"namespace": "ns1", "type": "after_raw"}).encode()
+        app_msg = bytes([0x01, 0x00,
+                         (len(body) >> 16) & 0xFF,
+                         (len(body) >> 8) & 0xFF,
+                         len(body) & 0xFF]) + body
+
+        stream = raw_msg + app_msg
+        pos = 0
+        async def readexactly(n):
+            nonlocal pos
+            if pos + n > len(stream):
+                raise asyncio.IncompleteReadError(b"", n)
+            chunk = stream[pos:pos + n]
+            pos += n
+            return chunk
+        mock_reader = unittest.mock.AsyncMock()
+        mock_reader.readexactly = readexactly
+        t._reader = mock_reader
+
+        seen = []
+        t.on("ns1", lambda m: seen.append(m))
+
+        task = asyncio.ensure_future(t._read_loop())
+        await asyncio.sleep(0.05)
+        self.assertTrue(task.done())
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["type"], "after_raw")
 
 
 if __name__ == "__main__":

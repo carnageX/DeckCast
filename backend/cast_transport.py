@@ -176,8 +176,27 @@ class CastTransport:
                         log.warning("Unparseable CAST message: %s", body[:200])
                         continue
                     await self._dispatch(message)
+
+                elif first == 0x02:
+                    # Raw (binary) message — opaque to us.
+                    # Header is 4 bytes after the type byte: 4-byte length.
+                    # Skip the payload to keep the stream framed correctly.
+                    length_bytes = await self._read_exactly(4)
+                    length = (
+                        (length_bytes[0] << 24)
+                        | (length_bytes[1] << 16)
+                        | (length_bytes[2] << 8)
+                        | length_bytes[3]
+                    )
+                    if length > 0:
+                        await self._read_exactly(length)
+
                 else:
-                    log.warning("Unknown CAST message type 0x%02x", first)
+                    log.warning(
+                        "Unknown CAST message type 0x%02x; "
+                        "connection framing may be corrupted", first
+                    )
+                    return  # stop the read loop rather than desync
         except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
             pass
         except Exception:
