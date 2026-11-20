@@ -173,113 +173,153 @@ class TestRecordAccumulation(unittest.TestCase):
     def test_try_publish_no_addr_no_device(self):
         self.b._srv_ports["k"] = 8009
         self.b._txt["k"] = {"fn": "test"}
-        self.b._try_publish("k", "k")
+        self.b._try_publish("k")
         self.assertNotIn("k", self.b._devices)
 
     def test_try_publish_all_records_creates_device(self):
-        key = "dev._googlecast._tcp.local"
-        self.b._srv_ports[key] = 8009
-        self.b._txt[key] = {"fn": "Living Room", "md": "Chromecast"}
-        self.b._addrs[key] = "10.0.0.1"
+        inst = "livingroom.local"
+        self.b._srv_ports[inst] = 8009
+        self.b._txt[inst] = {"fn": "Living Room", "md": "Chromecast"}
+        self.b._addrs[inst] = "10.0.0.1"
 
-        self.b._try_publish(key, key)
-        self.assertIn(key, self.b._devices)
-        d = self.b._devices[key]
+        self.b._try_publish(inst)
+        self.assertIn(inst, self.b._devices)
+        d = self.b._devices[inst]
         self.assertEqual(d.host, "10.0.0.1")
         self.assertEqual(d.port, 8009)
         self.assertEqual(d.friendly_name, "Living Room")
         self.assertEqual(d.model, "Chromecast")
-        self.assertEqual(d.name, "dev")
+        self.assertEqual(d.name, "livingroom")
 
     def test_try_publish_updates_existing_device(self):
-        key = "dev._googlecast._tcp.local"
-        self.b._srv_ports[key] = 8009
-        self.b._txt[key] = {"fn": "Old Name"}
-        self.b._addrs[key] = "10.0.0.1"
-        self.b._try_publish(key, key)
+        inst = "livingroom.local"
+        self.b._srv_ports[inst] = 8009
+        self.b._txt[inst] = {"fn": "Old Name"}
+        self.b._addrs[inst] = "10.0.0.1"
+        self.b._try_publish(inst)
 
-        self.b._txt[key] = {"fn": "New Name"}
-        self.b._addrs[key] = "10.0.0.2"
-        old_seen = self.b._devices[key].seen_at
-        self.b._try_publish(key, key)
+        self.b._txt[inst] = {"fn": "New Name"}
+        self.b._addrs[inst] = "10.0.0.2"
+        old_seen = self.b._devices[inst].seen_at
+        self.b._try_publish(inst)
 
-        d = self.b._devices[key]
+        d = self.b._devices[inst]
         self.assertEqual(d.friendly_name, "New Name")
         self.assertEqual(d.host, "10.0.0.2")
         self.assertGreaterEqual(d.seen_at, old_seen)
 
     def test_try_publish_default_friendly_name(self):
-        key = "mydevice._googlecast._tcp.local"
-        self.b._srv_ports[key] = 8009
-        self.b._txt[key] = {}
-        self.b._addrs[key] = "10.0.0.5"
+        inst = "mydevice.local"
+        self.b._srv_ports[inst] = 8009
+        self.b._txt[inst] = {}
+        self.b._addrs[inst] = "10.0.0.5"
 
-        self.b._try_publish(key, key)
-        d = self.b._devices[key]
+        self.b._try_publish(inst)
+        d = self.b._devices[inst]
         self.assertEqual(d.friendly_name, "mydevice")
 
     def test_try_publish_default_port(self):
-        key = "dev._googlecast._tcp.local"
-        self.b._txt[key] = {}
-        self.b._addrs[key] = "10.0.0.9"
-        self.b._try_publish(key, key)
-        d = self.b._devices[key]
+        inst = "dev.local"
+        self.b._txt[inst] = {}
+        self.b._addrs[inst] = "10.0.0.9"
+        self.b._try_publish(inst)
+        d = self.b._devices[inst]
         self.assertEqual(d.port, 8009)
+
+    # -- the real-world 192.168.1.174 case ----------------------------------
+
+    def test_chromecast_advertising_a_on_instance_local_is_found(self):
+        """A PTR on the service type, with SRV/TXT/A all on the
+        `<instance>.local` name (as the Chromecast spec example shows),
+        must produce one published device — this is exactly the 174 bug."""
+        # PTR: cast-device._googlecast._tcp.local. -> livingroom.local.
+        ptr_rd = cd._encode_name("livingroom.local.")
+        self.b._handle_packet(self._make_packet(
+            "cast-device._googlecast._tcp.local.", 12, ptr_rd))
+        # SRV on the instance
+        srv_rd = struct.pack("!HHH", 0, 0, 8009) + cd._encode_name("livingroom.local.")
+        self.b._handle_packet(self._make_packet("livingroom.local.", 33, srv_rd))
+        # A record on the instance
+        self.b._handle_packet(self._make_packet(
+            "livingroom.local.", 1, bytes([192, 168, 1, 174])))
+
+        devices = self.b.list_devices()
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0].host, "192.168.1.174")
+        self.assertEqual(devices[0].port, 8009)
+
+    def test_chromecast_advertising_a_on_service_name_still_found(self):
+        """Old-style: A record on the cast-device service name (what the
+        original code path handled).  Must still work."""
+        # PTR on the service type pointing at an instance
+        ptr_rd = cd._encode_name("cast-device._googlecast._tcp.local.")
+        self.b._handle_packet(self._make_packet(
+            "cast-device._googlecast._tcp.local.", 12, ptr_rd))
+        # SRV on the service name
+        srv_rd = struct.pack("!HHH", 0, 0, 8009) + cd._encode_name("host.local.")
+        self.b._handle_packet(self._make_packet(
+            "cast-device._googlecast._tcp.local.", 33, srv_rd))
+        # A record on the service name
+        self.b._handle_packet(self._make_packet(
+            "cast-device._googlecast._tcp.local.", 1, bytes([10, 0, 0, 7])))
+
+        self.assertTrue(len(self.b.list_devices()) >= 1)
 
     # -- list_devices / find -------------------------------------------------
 
     def test_list_devices_returns_values(self):
-        key = "dev._googlecast._tcp.local"
-        self.b._srv_ports[key] = 8009
-        self.b._txt[key] = {"fn": "Test"}
-        self.b._addrs[key] = "1.2.3.4"
-        self.b._try_publish(key, key)
+        inst = "dev.local"
+        self.b._srv_ports[inst] = 8009
+        self.b._txt[inst] = {"fn": "Test"}
+        self.b._addrs[inst] = "1.2.3.4"
+        self.b._try_publish(inst)
 
         devices = self.b.list_devices()
         self.assertEqual(len(devices), 1)
         self.assertEqual(devices[0].friendly_name, "Test")
 
-    def test_list_devices_prunes_stale(self):
-        key = "old._googlecast._tcp.local"
-        self.b._srv_ports[key] = 8009
-        self.b._txt[key] = {"fn": "Old"}
-        self.b._addrs[key] = "1.1.1.1"
-        self.b._try_publish(key, key)
+    def test_list_devices_does_not_prune_on_read(self):
+        """list_devices() must be safe to call repeatedly without dropping
+        devices (rescan relies on this)."""
+        inst = "old.local"
+        self.b._srv_ports[inst] = 8009
+        self.b._txt[inst] = {"fn": "Old"}
+        self.b._addrs[inst] = "1.1.1.1"
+        self.b._try_publish(inst)
 
-        self.b._devices[key].seen_at = time.monotonic() - 10.0
-        devices = self.b.list_devices()
-        self.assertEqual(len(devices), 0)
+        # even a long time later, list_devices() must not delete it
+        self.b._devices[inst].seen_at = time.monotonic() - 1000.0
+        self.assertEqual(len(self.b.list_devices()), 1)
+        self.assertEqual(len(self.b.list_devices()), 1)
 
     def test_find_by_friendly_name(self):
-        key = "dev._googlecast._tcp.local"
-        self.b._srv_ports[key] = 8009
-        self.b._txt[key] = {"fn": "Kitchen"}
-        self.b._addrs[key] = "2.2.2.2"
-        self.b._try_publish(key, key)
+        inst = "kitchen.local"
+        self.b._srv_ports[inst] = 8009
+        self.b._txt[inst] = {"fn": "Kitchen"}
+        self.b._addrs[inst] = "2.2.2.2"
+        self.b._try_publish(inst)
 
         d = self.b.find("Kitchen")
         self.assertIsNotNone(d)
         self.assertEqual(d.host, "2.2.2.2")
 
     def test_find_by_name(self):
-        key = "dev._googlecast._tcp.local"
-        self.b._srv_ports[key] = 8009
-        self.b._txt[key] = {"fn": "Kitchen"}
-        self.b._addrs[key] = "2.2.2.2"
-        self.b._try_publish(key, key)
+        inst = "dev.local"
+        self.b._srv_ports[inst] = 8009
+        self.b._txt[inst] = {"fn": "Kitchen"}
+        self.b._addrs[inst] = "2.2.2.2"
+        self.b._try_publish(inst)
 
-        d = self.b.find("dev")
-        self.assertIsNotNone(d)
+        self.assertIsNotNone(self.b.find("dev"))
 
     def test_find_by_full_name(self):
-        key = "dev._googlecast._tcp.local"
-        self.b._srv_ports[key] = 8009
-        self.b._txt[key] = {"fn": "Kitchen"}
-        self.b._addrs[key] = "2.2.2.2"
-        self.b._try_publish(key, key)
+        inst = "dev.local"
+        self.b._srv_ports[inst] = 8009
+        self.b._txt[inst] = {"fn": "Kitchen"}
+        self.b._addrs[inst] = "2.2.2.2"
+        self.b._try_publish(inst)
 
-        d = self.b.find(key)
-        self.assertIsNotNone(d)
+        self.assertIsNotNone(self.b.find(inst))
 
     def test_find_not_found(self):
         self.assertIsNone(self.b.find("nonexistent"))
@@ -357,11 +397,11 @@ class TestBrowserLifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_clears_devices(self):
         b = cd.CastBrowser()
-        key = "dev._googlecast._tcp.local"
+        key = "dev.local"
         b._addrs[key] = "1.2.3.4"
         b._srv_ports[key] = 8009
         b._txt[key] = {"fn": "test"}
-        b._try_publish(key, key)
+        b._try_publish(key)
         self.assertEqual(len(b._devices), 1)
 
         # stop() should clear devices

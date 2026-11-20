@@ -132,8 +132,12 @@ class Plugin:
     async def list_devices(self) -> list:
         if self.browser is None:
             await self.start_discovery()
+        else:
+            # actively re-broadcast queries so a device we missed gets
+            # another chance to answer (this is what "Rescan" is for)
+            self.browser.rescan()
         # give the browser a moment to find anything
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(2.0)
         return [self._device_to_dict(d) for d in self.browser.list_devices()]
 
     async def get_active_device(self) -> dict | None:

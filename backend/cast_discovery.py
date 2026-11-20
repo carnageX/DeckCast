@@ -97,11 +97,16 @@ class CastBrowser:
 
     def __init__(self):
         self._sock: Optional[socket.socket] = None
+        # devices keyed by PTR instance (e.g. "livingroom.local")
         self._devices: Dict[str, CastDevice] = {}
-        # transient state we accumulate between SRV / TXT / A answers
+        # transient state we accumulate between SRV / TXT / A answers, keyed
+        # by whichever name carries the record (instance OR the service name)
         self._srv_ports: Dict[str, int] = {}
         self._txt: Dict[str, Dict[str, str]] = {}
         self._addrs: Dict[str, str] = {}
+        # instance -> host, filled in by PTR answers so we can resolve the
+        # A record that arrives under the *service* name
+        self._ptr_map: Dict[str, str] = {}
         self._running = False
         self._read_task: Optional[asyncio.Task] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -180,6 +185,28 @@ class CastBrowser:
         except Exception:
             log.exception("mDNS packet parse failed")
 
+    # Names we treat as "this is a Chromecast instance" — the instance name
+    # we accumulate SRV/TXT/A under, and publish one device per instance.
+    _INSTANCE_HINTS = (".local", "_googlecast")
+
+    def _is_instance_name(self, name: str) -> bool:
+        """True if `name` (already lowercased, dotted) looks like a service
+        instance rather than the bare service type — e.g. `myroom.local`,
+        `cast-device._googlecast._tcp.local`, `581333ef-…._googlecast…`.
+
+        The bare type `_googlecast._tcp.local` / `cast-device._googlecast…`
+        with nothing before it is *not* an instance, but anything with a
+        non-empty first label is.
+        """
+        n = name.lower()
+        if n in ("_googlecast._tcp.local",):
+            return False
+        # must end with one of our known service families
+        if not (n.endswith("_googlecast._tcp.local") or n.endswith(".local")):
+            return False
+        first = n.split(".", 1)[0]
+        return bool(first) and first not in ("cast-device", "media-receiver")
+
     def _handle_record(self, data: bytes, offset: int):
         name, offset = _decode_name(data, offset)
         if offset + 10 > len(data):
@@ -190,21 +217,30 @@ class CastBrowser:
         key = name.lower()
 
         if rtype == TYPE_PTR:
+            # PTR lives on the *service type* name; its RDATA is the instance.
             target, _ = _decode_name(rd, 0)
-            tkey = target.lower().rstrip(".")
-            if tkey.endswith("_googlecast._tcp.local"):
-                self._send_query(target.encode("utf-8"), TYPE_SRV)
-                self._send_query(target.encode("utf-8"), TYPE_TXT)
+            instance = target.lower().rstrip(".")
+            if instance.endswith("_googlecast._tcp.local") or instance.endswith(".local"):
+                # remember the instance so an A record arriving under the
+                # bare service name can still be associated with it
+                self._ptr_map[key] = instance
+                # ask for everything about the instance
+                inst = target.encode("utf-8")
+                self._send_query(inst, TYPE_SRV)
+                self._send_query(inst, TYPE_TXT)
+                self._send_query(inst, TYPE_A)
         elif rtype == TYPE_SRV:
             if len(rd) < 6:
                 return
             _prio, _weight, port = struct.unpack_from("!HHH", rd, 0)
             target, _ = _decode_name(rd, 6)
-            self._srv_ports[key] = port
+            inst = self._resolve_instance(key, target)
+            self._srv_ports[inst] = port
             self._send_query(target.encode("utf-8"), TYPE_A)
-            self._try_publish(key, target.lower())
+            self._try_publish(inst)
         elif rtype == TYPE_TXT:
-            txt = self._txt.setdefault(key, {})
+            inst = self._resolve_instance(key, None)
+            txt = self._txt.setdefault(inst, {})
             i = 0
             while i < len(rd):
                 ln = rd[i]
@@ -215,31 +251,57 @@ class CastBrowser:
                 i += 1 + ln
         elif rtype == TYPE_A:
             if len(rd) == 4:
-                self._addrs[key] = ".".join(str(b) for b in rd)
-                self._try_publish(key, key)
+                inst = self._resolve_instance(key, None)
+                self._addrs[inst] = ".".join(str(b) for b in rd)
+                self._try_publish(inst)
 
-    def _try_publish(self, key: str, target: str):
-        """If we now have an A record, port and friendly name for `key`, publish."""
-        if key not in self._addrs:
+    def _resolve_instance(self, name: str, target: Optional[str]) -> str:
+        """Pick the canonical instance key for a record that arrived under
+        `name`, using `target` (the SRV's target, if any) as a hint.
+
+        Preference order:
+          1. the record's own name, if it's already an instance name
+          2. the PTR-mapped instance for this service type
+          3. the SRV target, if it's an instance name
+          4. the name itself (fallback, keeps us from losing the record)
+        """
+        name_l = name.lower().rstrip(".")
+        if self._is_instance_name(name_l):
+            return name_l
+        if name_l in self._ptr_map:
+            return self._ptr_map[name_l]
+        if target:
+            t = target.lower().rstrip(".")
+            if self._is_instance_name(t):
+                return t
+        return name_l
+
+    def _try_publish(self, inst: str):
+        """Publish/refresh the device for `inst` if we have an A record for it."""
+        host = self._addrs.get(inst)
+        if not host:
             return
-        port = self._srv_ports.get(key, 8009)
-        txt = self._txt.get(key, {})
-        device = self._devices.get(key)
-        friendly = txt.get("fn", key.split(".")[0])
+        port = self._srv_ports.get(inst, 8009)
+        txt = self._txt.get(inst, {})
+        # instance names like "livingroom.local" -> friendly fallback "livingroom"
+        fallback_name = inst.split(".")[0] or inst
+        friendly = txt.get("fn", fallback_name)
         model = txt.get("md", "")
+
+        device = self._devices.get(inst)
         if device is None:
             device = CastDevice(
-                name=key.split(".")[0],
-                full_name=key,
-                host=self._addrs[key],
+                name=fallback_name,
+                full_name=inst,
+                host=host,
                 port=port,
                 model=model,
                 friendly_name=friendly,
             )
-            self._devices[key] = device
+            self._devices[inst] = device
             log.info("Discovered Chromecast: %s", device)
         else:
-            device.host = self._addrs[key]
+            device.host = host
             device.port = port
             device.friendly_name = friendly
             device.model = model
@@ -262,10 +324,28 @@ class CastBrowser:
     #  public API
     # ------------------------------------------------------------------ #
 
+    def rescan(self) -> None:
+        """Actively re-broadcast queries for every record type, so a device
+        we didn't happen to catch on the initial burst gets another chance.
+        Safe to call while the browser is running."""
+        self._send_query(b"cast-device._googlecast._tcp.local.", TYPE_PTR)
+        self._send_query(b"_googlecast._tcp.local.", TYPE_PTR)
+        # also nudge any instances we've already seen about
+        for inst in set(self._ptr_map.values()) | set(self._devices.keys()):
+            i = inst.encode("utf-8")
+            self._send_query(i, TYPE_SRV)
+            self._send_query(i, TYPE_TXT)
+            self._send_query(i, TYPE_A)
+
     def list_devices(self) -> list:
-        now = time.monotonic()
-        for k in [k for k, v in self._devices.items() if now - v.seen_at > 6.0]:
-            del self._devices[k]
+        """Return the currently-known devices.
+
+        This deliberately does NOT prune stale entries: the caller (the
+        plugin) is free to call it on a timer, and pruning here would drop
+        a device the moment it stopped refreshing — which, for a receiver
+        that only re-announces occasionally, would make it flicker out of
+        the list.  Pruning is handled by `stop()`.
+        """
         return list(self._devices.values())
 
     def find(self, name: str) -> Optional[CastDevice]:
