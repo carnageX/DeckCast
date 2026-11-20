@@ -110,6 +110,7 @@ class CastBrowser:
         self._known_instances: set = set()
         self._running = False
         self._read_task: Optional[asyncio.Task] = None
+        self._retry_task: Optional[asyncio.Task] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     # ------------------------------------------------------------------ #
@@ -140,17 +141,36 @@ class CastBrowser:
 
     async def stop(self):
         self._running = False
-        if self._read_task is not None:
-            self._read_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._read_task
-            self._read_task = None
+        for t in (self._read_task, self._retry_task):
+            if t is not None:
+                t.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t
+        self._read_task = None
+        self._retry_task = None
         if self._sock is not None:
             with contextlib.suppress(OSError):
                 self._sock.close()
             self._sock = None
         self._devices.clear()
         log.info("mDNS browser stopped")
+
+    async def _retry_loop(self):
+        """Periodically re-query for instances we've seen a PTR for but
+        haven't fully resolved (missing SRV/TXT/A).  Some Chromecasts
+        only answer the 2nd or 3rd query."""
+        while self._running:
+            await asyncio.sleep(3)
+            if not self._running or self._sock is None:
+                break
+            for inst in list(self._known_instances):
+                if inst in self._devices and self._srv_ports.get(inst) and self._addrs.get(inst):
+                    continue
+                log.info("[mDNS] RETRY querying instance %s", inst)
+                i = inst.encode("utf-8")
+                self._send_query(i, TYPE_SRV)
+                self._send_query(i, TYPE_TXT)
+                self._send_query(i, TYPE_A)
 
     # ------------------------------------------------------------------ #
     #  mDNS wire format
@@ -287,11 +307,17 @@ class CastBrowser:
             # _resolve_instance can find it when a record arrives under
             # the instance name itself (e.g. "dev._googlecast._tcp.local")
             self._ptr_map[instance] = instance
-            # ask for everything about the instance
+            # ask for everything about the instance — send to BOTH the
+            # instance name and the service-type name, because some
+            # Chromecasts only answer queries on the service-type name.
             inst = target.encode("utf-8")
             self._send_query(inst, TYPE_SRV)
             self._send_query(inst, TYPE_TXT)
             self._send_query(inst, TYPE_A)
+            svc = name_l.encode("utf-8")
+            self._send_query(svc, TYPE_SRV)
+            self._send_query(svc, TYPE_TXT)
+            self._send_query(svc, TYPE_A)
         elif rtype == TYPE_SRV:
             if len(rd) < 6:
                 return
@@ -395,13 +421,15 @@ class CastBrowser:
     def _send_query(self, name: bytes, qtype: int):
         if self._sock is None:
             return
-        # header: unicast-response bit set, 1 question
-        header = struct.pack("!6H", 0x8000, 0x0000, 1, 0, 0, 0)
+        # header: ID=0 (mDNS standard), flags=0, 1 question
+        header = struct.pack("!6H", 0x0000, 0x0000, 1, 0, 0, 0)
         question = _encode_name(name.decode("utf-8", "replace")) + struct.pack(
             "!HH", qtype, 1
         )
         try:
             self._sock.sendto(header + question, (MDNS_ADDR, MDNS_PORT))
+            _TQ = {1: "A", 12: "PTR", 16: "TXT", 33: "SRV"}
+            log.info("[mDNS] QUERY %s %s", _TQ.get(qtype, qtype), name.decode("utf-8", "replace"))
         except Exception as e:
             log.debug("mDNS query failed: %s", e)
 

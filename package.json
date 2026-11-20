@@ -1,6 +1,6 @@
 {
   "name": "deckcast",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Cast your Steam Deck screen to a standard Chromecast receiver",
   "type": "module",
   "scripts": {
