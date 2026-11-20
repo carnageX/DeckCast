@@ -98,47 +98,60 @@ class TestRecordAccumulation(unittest.TestCase):
         record = name_enc + struct.pack("!HHIH", rtype, 1, 120, len(rd)) + rd
         return header + record
 
+    def _send_ptr(self, instance: str):
+        """Send a PTR record on cast-device._googlecast._tcp.local pointing
+        at `instance`.  Required before SRV/TXT/A records will be accepted."""
+        ptr_rd = cd._encode_name(instance + ".")
+        packet = self._make_packet("cast-device._googlecast._tcp.local.", 12, ptr_rd)
+        self.b._handle_packet(packet)
+
     # -- SRV ----------------------------------------------------------------
 
     def test_srv_record_sets_port(self):
-        key = "dev._googlecast._tcp.local"  # no trailing dot (matches code)
+        self._send_ptr("dev")
+        key = "dev._googlecast._tcp.local"
         target = "cast1._googlecast._tcp.local."
         rd = struct.pack("!HHH", 0, 0, 8009) + cd._encode_name(target)
         packet = self._make_packet(key, 33, rd)
 
         self.b._handle_packet(packet)
-        self.assertEqual(self.b._srv_ports[key], 8009)
+        # _resolve_instance maps to the PTR instance
+        self.assertEqual(self.b._srv_ports.get("dev"), 8009)
 
     def test_srv_record_short_rd_ignored(self):
+        self._send_ptr("dev")
         key = "dev._googlecast._tcp.local"
         rd = struct.pack("!HH", 0, 0)  # only 4 bytes, needs 6
         packet = self._make_packet(key, 33, rd)
 
         self.b._handle_packet(packet)
-        self.assertNotIn(key, self.b._srv_ports)
+        self.assertNotIn("dev", self.b._srv_ports)
 
     # -- TXT ----------------------------------------------------------------
 
     def test_txt_record_parses_fn_and_md(self):
+        self._send_ptr("dev")
         key = "dev._googlecast._tcp.local"
         pairs = [b"fn=My Cast", b"md=Chromecast"]
         rd = b"".join(bytes([len(p)]) + p for p in pairs)
         packet = self._make_packet(key, 16, rd)
 
         self.b._handle_packet(packet)
-        self.assertEqual(self.b._txt[key]["fn"], "My Cast")
-        self.assertEqual(self.b._txt[key]["md"], "Chromecast")
+        self.assertEqual(self.b._txt["dev"]["fn"], "My Cast")
+        self.assertEqual(self.b._txt["dev"]["md"], "Chromecast")
 
     def test_txt_record_with_no_equals(self):
+        self._send_ptr("dev")
         key = "dev._googlecast._tcp.local"
         rd = bytes([1]) + b"x"   # 1-char value, no '='
         packet = self._make_packet(key, 16, rd)
 
         self.b._handle_packet(packet)
-        self.assertIn(key, self.b._txt)
-        self.assertEqual(len(self.b._txt[key]), 0)
+        self.assertIn("dev", self.b._txt)
+        self.assertEqual(len(self.b._txt["dev"]), 0)
 
     def test_txt_record_multiple_values_same_key(self):
+        self._send_ptr("dev")
         key = "dev._googlecast._tcp.local"
         rd = b"".join([
             bytes([2]) + b"f1",
@@ -148,25 +161,52 @@ class TestRecordAccumulation(unittest.TestCase):
 
         self.b._handle_packet(packet)
         # No '=' so nothing parsed, but key should exist
-        self.assertIn(key, self.b._txt)
+        self.assertIn("dev", self.b._txt)
 
     # -- A record ------------------------------------------------------------
 
     def test_a_record_sets_addr(self):
+        self._send_ptr("dev")
         key = "dev._googlecast._tcp.local"
         rd = bytes([192, 168, 1, 42])
         packet = self._make_packet(key, 1, rd)
 
         self.b._handle_packet(packet)
-        self.assertEqual(self.b._addrs[key], "192.168.1.42")
+        self.assertEqual(self.b._addrs["dev"], "192.168.1.42")
 
     def test_a_record_wrong_length_ignored(self):
+        self._send_ptr("dev")
         key = "dev._googlecast._tcp.local"
         rd = bytes([1, 2, 3])  # 3 bytes, not 4
         packet = self._make_packet(key, 1, rd)
 
         self.b._handle_packet(packet)
-        self.assertNotIn(key, self.b._addrs)
+        self.assertNotIn("dev", self.b._addrs)
+
+    # -- Noise rejection -----------------------------------------------------
+
+    def test_non_googlecast_ptr_is_rejected(self):
+        """A PTR under _raop._tcp.local (Sonos/AirPlay) must be ignored."""
+        ptr_rd = cd._encode_name("myspeaker.local.")
+        packet = self._make_packet("_raop._tcp.local.", 12, ptr_rd)
+        self.b._handle_packet(packet)
+        self.assertEqual(len(self.b._devices), 0)
+
+    def test_srv_under_unknown_service_is_rejected(self):
+        """A SRV record under _ipp._tcp.local (printer) must be ignored."""
+        key = "mprinter._ipp._tcp.local"
+        rd = struct.pack("!HHH", 0, 0, 631) + cd._encode_name("printer.local.")
+        packet = self._make_packet(key, 33, rd)
+        self.b._handle_packet(packet)
+        self.assertEqual(len(self.b._devices), 0)
+
+    def test_local_name_without_ptr_is_rejected(self):
+        """An A record on random.local (no _googlecast PTR) must be ignored."""
+        rd = bytes([10, 0, 0, 5])
+        packet = self._make_packet("random.local.", 1, rd)
+        self.b._handle_packet(packet)
+        self.assertEqual(len(self.b._devices), 0)
+        self.assertEqual(self.b._addrs, {})
 
     # -- _try_publish --------------------------------------------------------
 

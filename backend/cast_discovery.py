@@ -97,16 +97,17 @@ class CastBrowser:
 
     def __init__(self):
         self._sock: Optional[socket.socket] = None
-        # devices keyed by PTR instance (e.g. "livingroom.local")
+        # devices keyed by instance (e.g. "dev", "livingroom.local")
         self._devices: Dict[str, CastDevice] = {}
         # transient state we accumulate between SRV / TXT / A answers, keyed
-        # by whichever name carries the record (instance OR the service name)
+        # by the resolved instance
         self._srv_ports: Dict[str, int] = {}
         self._txt: Dict[str, Dict[str, str]] = {}
         self._addrs: Dict[str, str] = {}
-        # instance -> host, filled in by PTR answers so we can resolve the
-        # A record that arrives under the *service* name
+        # service-name -> instance, filled in by PTR answers
         self._ptr_map: Dict[str, str] = {}
+        # set of instance names we've confirmed via a PTR (authoritative)
+        self._known_instances: set = set()
         self._running = False
         self._read_task: Optional[asyncio.Task] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -178,6 +179,7 @@ class CastBrowser:
                 offset += 4
             for _ in range(an):
                 try:
+                    self._log_record(data, offset)
                     self._handle_record(data, offset)
                 except Exception as e:
                     log.debug("bad mDNS answer: %s", e)
@@ -185,27 +187,77 @@ class CastBrowser:
         except Exception:
             log.exception("mDNS packet parse failed")
 
-    # Names we treat as "this is a Chromecast instance" — the instance name
-    # we accumulate SRV/TXT/A under, and publish one device per instance.
-    _INSTANCE_HINTS = (".local", "_googlecast")
+    def _log_record(self, data: bytes, offset: int):
+        """Log every mDNS answer record we see (name, type, RDATA summary).
+        Useful for diagnosing "why doesn't my Chromecast show up"."""
+        try:
+            name, off = _decode_name(data, offset)
+            if off + 10 > len(data):
+                return
+            rtype, _rclass, _ttl, rdlength = struct.unpack_from("!HHIH", data, off)
+            off += 10
+            rd = data[off:off + rdlength]
+            _TYPE_NAMES = {1: "A", 12: "PTR", 16: "TXT", 33: "SRV"}
+            tname = _TYPE_NAMES.get(rtype, f"#{rtype}")
 
-    def _is_instance_name(self, name: str) -> bool:
-        """True if `name` (already lowercased, dotted) looks like a service
-        instance rather than the bare service type — e.g. `myroom.local`,
-        `cast-device._googlecast._tcp.local`, `581333ef-…._googlecast…`.
+            # Summarize RDATA in a useful way
+            if rtype == TYPE_PTR:
+                target, _ = _decode_name(rd, 0)
+                detail = f"-> {target}"
+            elif rtype == TYPE_SRV:
+                _p, _w, port = struct.unpack_from("!HHH", rd, 0)
+                target, _ = _decode_name(rd, 6)
+                detail = f"port={port} target={target}"
+            elif rtype == TYPE_TXT:
+                parts = []
+                i = 0
+                while i < len(rd):
+                    ln = rd[i]
+                    parts.append(rd[i + 1:i + 1 + ln].decode("utf-8", "replace"))
+                    i += 1 + ln
+                detail = " ".join(parts)
+            elif rtype == TYPE_A and len(rd) == 4:
+                detail = ".".join(str(b) for b in rd)
+            else:
+                detail = f"rdlength={rdlength}"
+            log.info("[mDNS] %-5s %s %s", tname, name, detail)
+        except Exception:
+            pass  # never let logging crash the packet handler
 
-        The bare type `_googlecast._tcp.local` / `cast-device._googlecast…`
-        with nothing before it is *not* an instance, but anything with a
-        non-empty first label is.
+    # The service types a real Chromecast advertises.  We only accept
+    # instances of these — anything else (Sonos, HomeKit, printers, etc.)
+    # is noise and must be filtered out.
+    _KNOWN_SERVICE_TYPES = frozenset({
+        "cast-device._googlecast._tcp.local",
+        "media-receiver._googlecast._tcp.local",
+    })
+
+    def _is_chromecast_instance(self, name: str) -> bool:
+        """True if `name` (already lowercased, dotted, no trailing dot) is a
+        Chromecast service instance we should accept.
+
+        Accepts:
+          - `<anything>._googlecast._tcp.local`  (the PTR instance form)
+          - `<anything>.local`  (the SRV/TXT/A instance form, only if we've
+            already seen a PTR for this instance — checked by the caller)
+
+        Rejects:
+          - the bare service type `_googlecast._tcp.local`
+          - anything that doesn't end in one of the known service types
         """
-        n = name.lower()
-        if n in ("_googlecast._tcp.local",):
+        n = name.lower().rstrip(".")
+        if not n:
             return False
-        # must end with one of our known service families
-        if not (n.endswith("_googlecast._tcp.local") or n.endswith(".local")):
-            return False
-        first = n.split(".", 1)[0]
-        return bool(first) and first not in ("cast-device", "media-receiver")
+        # Accept any instance under a known _googlecast service type
+        for st in self._KNOWN_SERVICE_TYPES:
+            if n == st or n.endswith("." + st):
+                return True
+        # Also accept `<x>.local` — but only if we've seen a PTR mapping to
+        # it (the caller checks _ptr_map before calling this).  We return
+        # True here and let the caller do the PTR check.
+        if n.endswith(".local"):
+            return True
+        return False
 
     def _handle_record(self, data: bytes, offset: int):
         name, offset = _decode_name(data, offset)
@@ -218,28 +270,43 @@ class CastBrowser:
 
         if rtype == TYPE_PTR:
             # PTR lives on the *service type* name; its RDATA is the instance.
+            # Only accept PTRs under the _googlecast service types.
+            name_l = key.lower().rstrip(".")
+            if not any(name_l == st or name_l.endswith("." + st) for st in self._KNOWN_SERVICE_TYPES):
+                return
             target, _ = _decode_name(rd, 0)
             instance = target.lower().rstrip(".")
-            if instance.endswith("_googlecast._tcp.local") or instance.endswith(".local"):
-                # remember the instance so an A record arriving under the
-                # bare service name can still be associated with it
-                self._ptr_map[key] = instance
-                # ask for everything about the instance
-                inst = target.encode("utf-8")
-                self._send_query(inst, TYPE_SRV)
-                self._send_query(inst, TYPE_TXT)
-                self._send_query(inst, TYPE_A)
+            if not instance:
+                return
+            # remember the instance so records arriving under the
+            # bare service name can still be associated with it
+            self._ptr_map[name_l] = instance
+            # mark this instance as confirmed (authoritative)
+            self._known_instances.add(instance)
+            # also register the instance as a key in _ptr_map so that
+            # _resolve_instance can find it when a record arrives under
+            # the instance name itself (e.g. "dev._googlecast._tcp.local")
+            self._ptr_map[instance] = instance
+            # ask for everything about the instance
+            inst = target.encode("utf-8")
+            self._send_query(inst, TYPE_SRV)
+            self._send_query(inst, TYPE_TXT)
+            self._send_query(inst, TYPE_A)
         elif rtype == TYPE_SRV:
             if len(rd) < 6:
                 return
             _prio, _weight, port = struct.unpack_from("!HHH", rd, 0)
             target, _ = _decode_name(rd, 6)
             inst = self._resolve_instance(key, target)
+            if inst is None:
+                return
             self._srv_ports[inst] = port
             self._send_query(target.encode("utf-8"), TYPE_A)
             self._try_publish(inst)
         elif rtype == TYPE_TXT:
             inst = self._resolve_instance(key, None)
+            if inst is None:
+                return
             txt = self._txt.setdefault(inst, {})
             i = 0
             while i < len(rd):
@@ -252,29 +319,47 @@ class CastBrowser:
         elif rtype == TYPE_A:
             if len(rd) == 4:
                 inst = self._resolve_instance(key, None)
+                if inst is None:
+                    return
                 self._addrs[inst] = ".".join(str(b) for b in rd)
                 self._try_publish(inst)
 
-    def _resolve_instance(self, name: str, target: Optional[str]) -> str:
+    def _resolve_instance(self, name: str, target: Optional[str]) -> Optional[str]:
         """Pick the canonical instance key for a record that arrived under
         `name`, using `target` (the SRV's target, if any) as a hint.
 
+        Returns None if the record doesn't look like a Chromecast at all
+        (e.g. a Sonos `_raop._tcp.local` record, or a random `.local` name
+        we never saw a `_googlecast` PTR for).
+
         Preference order:
-          1. the record's own name, if it's already an instance name
-          2. the PTR-mapped instance for this service type
-          3. the SRV target, if it's an instance name
-          4. the name itself (fallback, keeps us from losing the record)
+          1. PTR-mapped instance (authoritative: the PTR told us the instance)
+          2. the record's own name, if it's a known `_googlecast` instance
+          3. the SRV target, if it's a known `_googlecast` instance
+          4. None (reject — not a Chromecast)
         """
         name_l = name.lower().rstrip(".")
-        if self._is_instance_name(name_l):
-            return name_l
+        _suffix = "_googlecast._tcp.local"
+        # 1. PTR-mapped: we saw a `_googlecast` PTR under this name
         if name_l in self._ptr_map:
             return self._ptr_map[name_l]
+        # 2. The record's name *is* a known instance (e.g. "dev")
+        if name_l in self._known_instances:
+            return name_l
+        # 3. Name is `<x>._googlecast._tcp.local` -> extract `x`
+        if name_l.endswith("." + _suffix):
+            prefix = name_l[:-(len(_suffix) + 1)]
+            if prefix:
+                return prefix
+        # 4. SRV target is `<x>._googlecast._tcp.local` -> extract `x`
         if target:
             t = target.lower().rstrip(".")
-            if self._is_instance_name(t):
-                return t
-        return name_l
+            if t.endswith("." + _suffix):
+                prefix = t[:-(len(_suffix) + 1)]
+                if prefix:
+                    return prefix
+        # 5. Reject
+        return None
 
     def _try_publish(self, inst: str):
         """Publish/refresh the device for `inst` if we have an A record for it."""
