@@ -15,26 +15,39 @@ import backend.cast_transport as ct
 
 
 class MockTransport:
-    def __init__(self, replies=None):
+    """Mimics the CastTransport API used by CastSession."""
+
+    def __init__(self, replies=None, transport_id="web-5"):
         self.replies = replies or {}
         self.calls = []
         self._next_id = 1
+        self._transport_id = transport_id
 
-    async def request(self, ns, payload, timeout=None):
-        self.calls.append(("request", ns, payload, timeout))
-        key = payload.get("type", "")
-        if key in self.replies:
-            return self.replies[key]
-        # default: success
-        return {"status": 0, "sessionId": 1, "mediaSessionId": 100,
-                "requestId": self._next_id}
+    async def launch_app(self, app_id="CC1AD845"):
+        self.calls.append(("launch_app", app_id))
+        if "launch_error" in self.replies:
+            raise ct.CastTransportError(self.replies["launch_error"])
+        return self._transport_id
 
-    async def fire_and_forget(self, ns, payload, timeout=None):
-        self.calls.append(("fire_and_forget", ns, payload, timeout))
-        key = payload.get("type", "")
-        if key in self.replies:
-            return self.replies[key]
-        return {"status": 0, "requestId": self._next_id}
+    async def send_media_load(self, url, content_type="video/mp4", title="Steam Deck"):
+        self.calls.append(("send_media_load", url, content_type, title))
+        return {"status": 0}
+
+    async def send_media_play(self):
+        self.calls.append(("send_media_play",))
+        return {"status": 0}
+
+    async def send_media_pause(self):
+        self.calls.append(("send_media_pause",))
+        return {"status": 0}
+
+    async def send_media_stop(self):
+        self.calls.append(("send_media_stop",))
+        return {"status": 0}
+
+    async def send_system_stop(self):
+        self.calls.append(("send_system_stop",))
+        return {"status": 0}
 
 
 class TestCastSession(unittest.IsolatedAsyncioTestCase):
@@ -43,111 +56,95 @@ class TestCastSession(unittest.IsolatedAsyncioTestCase):
         self.mock = MockTransport()
         self.s = cs.CastSession(self.mock)
 
-    # -- start ---------------------------------------------------------------
+    # -- launch ---------------------------------------------------------------
 
-    async def test_start_success(self):
-        sid = await self.s.start()
-        self.assertEqual(sid, 1)
-        self.assertEqual(self.s.session_id, 1)
+    async def test_launch_success(self):
+        tid = await self.s.launch()
+        self.assertEqual(tid, "web-5")
+        self.assertEqual(self.s.transport_id, "web-5")
         self.assertEqual(len(self.mock.calls), 1)
-        self.assertEqual(self.mock.calls[0][0], "request")
-        self.assertEqual(self.mock.calls[0][2]["type"], "openSession")
+        self.assertEqual(self.mock.calls[0][0], "launch_app")
 
-    async def test_start_failure_raises(self):
-        self.mock.replies["openSession"] = {"status": 1, "message": "denied"}
+    async def test_launch_failure_raises(self):
+        self.mock.replies["launch_error"] = "timeout"
         with self.assertRaises(ct.CastTransportError):
-            await self.s.start()
-        self.assertIsNone(self.s.session_id)
-
-    # -- close ---------------------------------------------------------------
-
-    async def test_close_sends_close_session(self):
-        self.s.session_id = 5
-        await self.s.close()
-        self.assertIsNone(self.s.session_id)
-        self.assertIsNone(self.s.load_token)
-        # Should have called fire_and_forget with closeSession
-        ff = [c for c in self.mock.calls if c[0] == "fire_and_forget"]
-        self.assertEqual(len(ff), 1)
-        self.assertEqual(ff[0][2]["type"], "closeSession")
-        self.assertEqual(ff[0][2]["sessionId"], 5)
-
-    async def test_close_no_session(self):
-        # Should be a no-op
-        await self.s.close()
-        self.assertEqual(len(self.mock.calls), 0)
+            await self.s.launch()
+        self.assertIsNone(self.s.transport_id)
 
     # -- load_live ------------------------------------------------------------
 
-    async def test_load_live_success(self):
-        await self.s.load_live("http://192.168.1.10:8069/live")
-        self.assertEqual(self.s.load_token, 100)
-        self.assertEqual(self.s.session_id, 1)
-        # Check the load payload
-        req = [c for c in self.mock.calls if c[0] == "request"]
-        load_calls = [c for c in req if c[2].get("type") == "load"]
+    async def test_load_live_without_session_starts_one(self):
+        url = "http://192.168.1.10:8069/live"
+        await self.s.load_live(url)
+        # Should have called launch_app (since no session) then send_media_load
+        launch_calls = [c for c in self.mock.calls if c[0] == "launch_app"]
+        load_calls = [c for c in self.mock.calls if c[0] == "send_media_load"]
+        self.assertEqual(len(launch_calls), 1)
         self.assertEqual(len(load_calls), 1)
-        media = load_calls[0][2]["media"]
-        self.assertEqual(media["contentId"], "http://192.168.1.10:8069/live")
-        self.assertEqual(media["streamType"], "LIVE")
-        self.assertEqual(media["contentType"], "video/mp2t")
+        self.assertEqual(load_calls[0][1], url)
+
+    async def test_load_live_with_existing_session(self):
+        self.s.transport_id = "web-5"
+        url = "http://10.0.0.5:8069/live"
+        await self.s.load_live(url)
+        launch_calls = [c for c in self.mock.calls if c[0] == "launch_app"]
+        load_calls = [c for c in self.mock.calls if c[0] == "send_media_load"]
+        self.assertEqual(len(launch_calls), 0)  # no new launch
+        self.assertEqual(len(load_calls), 1)
+        self.assertEqual(load_calls[0][1], url)
 
     async def test_load_live_custom_params(self):
+        self.s.transport_id = "web-5"
         await self.s.load_live(
-            "http://10.0.0.1:8069/live",
-            content_type="application/vnd.apple.mpegurl",
-            width=1920, height=1080, title="My Deck",
+            url="http://1.2.3.4:8069/live",
+            content_type="video/webm",
+            title="Deck Mirror",
         )
-        req = [c for c in self.mock.calls if c[0] == "request"]
-        load_calls = [c for c in req if c[2].get("type") == "load"]
-        media = load_calls[0][2]["media"]
-        self.assertEqual(media["contentType"], "application/vnd.apple.mpegurl")
-        self.assertEqual(media["metadata"]["title"], "My Deck")
-        self.assertEqual(media["customData"]["width"], 1920)
+        load_calls = [c for c in self.mock.calls if c[0] == "send_media_load"]
+        self.assertEqual(load_calls[0][2], "video/webm")
+        self.assertEqual(load_calls[0][3], "Deck Mirror")
 
-    async def test_load_live_failure_raises(self):
-        self.mock.replies["load"] = {"status": 2, "message": "unsupported"}
-        # Open session first
-        self.mock.replies["openSession"] = {"status": 0, "sessionId": 1}
-        with self.assertRaises(ct.CastTransportError):
-            await self.s.load_live("http://1.2.3.4:8069/live")
-
-    async def test_load_live_without_session_starts_one(self):
-        await self.s.load_live("http://1.2.3.4:8069/live")
-        # Should have called openSession (auto-start)
-        types = [c[2].get("type") for c in self.mock.calls if c[0] == "request"]
-        self.assertIn("openSession", types)
-
-    # -- play / pause / stop ---------------------------------------------------
+    # -- play / pause / stop --------------------------------------------------
 
     async def test_play_sends_play(self):
-        self.s.session_id = 7
+        self.s.transport_id = "web-5"
         await self.s.play()
-        ff = [c for c in self.mock.calls if c[0] == "fire_and_forget"]
-        self.assertEqual(len(ff), 1)
-        self.assertEqual(ff[0][2]["type"], "play")
-        self.assertEqual(ff[0][2]["sessionId"], 7)
+        play_calls = [c for c in self.mock.calls if c[0] == "send_media_play"]
+        self.assertEqual(len(play_calls), 1)
 
     async def test_play_no_session(self):
+        # Should be a no-op without a transport_id
         await self.s.play()
-        self.assertEqual(len(self.mock.calls), 0)
+        play_calls = [c for c in self.mock.calls if c[0] == "send_media_play"]
+        self.assertEqual(len(play_calls), 0)
 
     async def test_pause_sends_pause(self):
-        self.s.session_id = 7
+        self.s.transport_id = "web-5"
         await self.s.pause()
-        ff = [c for c in self.mock.calls if c[0] == "fire_and_forget"]
-        self.assertEqual(ff[0][2]["type"], "pause")
+        pause_calls = [c for c in self.mock.calls if c[0] == "send_media_pause"]
+        self.assertEqual(len(pause_calls), 1)
 
     async def test_stop_sends_stop(self):
-        self.s.session_id = 7
+        self.s.transport_id = "web-5"
         await self.s.stop()
-        ff = [c for c in self.mock.calls if c[0] == "fire_and_forget"]
-        self.assertEqual(ff[0][2]["type"], "stop")
+        stop_calls = [c for c in self.mock.calls if c[0] == "send_media_stop"]
+        self.assertEqual(len(stop_calls), 1)
 
     async def test_stop_no_session(self):
         await self.s.stop()
-        self.assertEqual(len(self.mock.calls), 0)
+        stop_calls = [c for c in self.mock.calls if c[0] == "send_media_stop"]
+        self.assertEqual(len(stop_calls), 0)
 
+    # -- close ----------------------------------------------------------------
 
-if __name__ == "__main__":
-    unittest.main()
+    async def test_close_sends_system_stop(self):
+        self.s.transport_id = "web-5"
+        await self.s.close()
+        self.assertIsNone(self.s.transport_id)
+        stop_calls = [c for c in self.mock.calls if c[0] == "send_system_stop"]
+        self.assertEqual(len(stop_calls), 1)
+
+    async def test_close_no_session(self):
+        # Should still try to send system stop (harmless)
+        await self.s.close()
+        self.assertIsNone(self.s.transport_id)
