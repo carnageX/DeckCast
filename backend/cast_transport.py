@@ -20,17 +20,22 @@ Wire format (from the official Cast protocol documentation):
   third-party dependencies.  The message set we need is small and well-defined.
 
 Connection sequence (verified against the Cast protocol docs and pychromecast):
-  1. TCP connect to port 8009 (TLS is optional; plain TCP works on the LAN).
-  2. Send CONNECT  on namespace "urn:x-cast:com.google.cast.tp.connection"
+  1. TLS connect to port 8009 (TLS is REQUIRED; the Chromecast sends a
+     TLS ClientHello response — plain TCP causes garbage on read).
+  2. Send DeviceAuth challenge (empty binary) on namespace
+     "urn:x-cast:com.google.cast.tp.deviceauth" with destination_id "receiver-0".
+  3. Send CONNECT  on namespace "urn:x-cast:com.google.cast.tp.connection"
      with destination_id "receiver-0".
-  3. Receive RECV_OK or RECEIVER_STATUS.
-  4. Send LAUNCH on namespace "urn:x-cast:com.google.cast.receiver"
+  4. Receive RECV_OK or RECEIVER_STATUS.
+  5. Send LAUNCH on namespace "urn:x-cast:com.google.cast.receiver"
      with destination_id "receiver-0".
-  5. Receive RECEIVER_STATUS containing the app's transportId.
-  6. Send CONNECT to the app's transportId (destination_id = transportId).
-  7. Send LOAD on namespace "urn:x-cast:com.google.cast.media"
+  6. Receive RECEIVER_STATUS containing the app's transportId.
+  7. Send CONNECT to the app's transportId (destination_id = transportId).
+  8. Send LOAD on namespace "urn:x-cast:com.google.cast.media"
      with destination_id = transportId.
-  8. The receiver starts playing the stream.
+  9. The receiver starts playing the stream.
+
+  Heartbeat: PING on "urn:x-cast:com.google.cast.tp.heartbeat" every ~5 s.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import ssl
 import struct
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -263,9 +269,16 @@ class CastTransport:
     # ------------------------------------------------------------------ #
 
     async def connect(self):
-        """Open TCP connection, perform CONNECT handshake, start heartbeat."""
+        """Open TLS connection, perform CONNECT handshake, start heartbeat."""
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
         self._reader, self._writer = await asyncio.wait_for(
-            asyncio.open_connection(self.host, self.port), timeout=self.timeout
+            asyncio.open_connection(
+                self.host, self.port, ssl=ctx,
+                server_hostname=self.host,
+            ),
+            timeout=self.timeout,
         )
         self._read_task = asyncio.get_running_loop().create_task(
             self._read_loop(), name="cast-read-loop"
@@ -273,10 +286,15 @@ class CastTransport:
         self._heartbeat_task = asyncio.get_running_loop().create_task(
             self._heartbeat_loop(), name="cast-heartbeat"
         )
-        log.info("CASTv2 transport connected to %s:%s", self.host, self.port)
+        log.info("CASTv2 transport connected to %s:%s (TLS)", self.host, self.port)
 
-        # Send CONNECT on the connection namespace.
-        # The receiver-0 destination_id is the platform receiver.
+        # 1. DeviceAuth challenge (required as first message; we send an
+        #    empty payload — the response is optional and we don't verify).
+        #    This must be a binary payload (payload_type=1) with empty data.
+        await self._send_message_binary(NS_DEVICEAUTH, "receiver-0", b"")
+        await asyncio.sleep(0.1)
+
+        # 2. CONNECT on the connection namespace (establishes virtual connection).
         connect_payload = {
             "type": "CONNECT",
             "userAgent": "DeckCast/0.1 (Steam Deck)",
