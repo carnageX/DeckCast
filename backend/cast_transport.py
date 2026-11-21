@@ -426,24 +426,30 @@ class CastTransport:
                 payload = msg.get("payload")
                 dest_id = msg.get("destination_id", "")
 
+                if payload is not None:
+                    payload_preview = repr(payload)[:200]
+                else:
+                    payload_preview = None
                 log.debug(
                     "RCV ns=%s dest=%s payload=%s",
-                    namespace, dest_id,
-                    (payload if isinstance(payload, dict) else str(payload))[:200] if payload else None,
+                    namespace, dest_id, payload_preview,
                 )
 
-                # dispatch
-                if payload is not None and isinstance(payload, dict):
-                    await self._dispatch(namespace, dest_id, payload)
-                else:
-                    # binary or non-dict payload: route to listeners anyway
-                    for listener in self._listeners.get(namespace, []):
-                        try:
-                            result = listener({"payload_binary": msg.get("payload_binary")})
-                            if asyncio.iscoroutine(result):
-                                await result
-                        except Exception:
-                            log.exception("CAST listener for %s raised", namespace)
+                # dispatch (wrap so a bad message cannot kill the loop)
+                try:
+                    if payload is not None and isinstance(payload, dict):
+                        await self._dispatch(namespace, dest_id, payload)
+                    else:
+                        # binary or non-dict payload: route to listeners anyway
+                        for listener in self._listeners.get(namespace, []):
+                            try:
+                                result = listener({"payload_binary": msg.get("payload_binary")})
+                                if asyncio.iscoroutine(result):
+                                    await result
+                            except Exception:
+                                log.exception("CAST listener for %s raised", namespace)
+                except Exception:
+                    log.exception("CAST dispatch for ns=%s failed", namespace)
 
         except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
             pass
