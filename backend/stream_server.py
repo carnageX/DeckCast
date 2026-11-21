@@ -163,6 +163,7 @@ def stop_capture():
 
 class _StreamHandler(BaseHTTPRequestHandler):
     stream_proc: Optional[subprocess.Popen] = None  # class-level, shared
+    protocol_version = "HTTP/1.1"  # Chromecast requires HTTP/1.1
 
     def log_message(self, fmt, *args):  # silence default stderr logging
         log.debug(fmt, *args)
@@ -206,11 +207,13 @@ class _StreamHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         assert proc.stdout is not None
+        bytes_sent = 0
         try:
             while True:
                 chunk = proc.stdout.read(65536)
                 if not chunk:
                     break
+                bytes_sent += len(chunk)
                 self.wfile.write(b"%x\r\n" % len(chunk))
                 self.wfile.write(chunk + b"\r\n")
                 self.wfile.flush()
@@ -220,6 +223,14 @@ class _StreamHandler(BaseHTTPRequestHandler):
         finally:
             if type(self).stream_proc is proc:
                 type(self).stream_proc = None
+            if bytes_sent == 0:
+                # Stream produced no data — drain stderr to see why
+                with contextlib.suppress(Exception):
+                    stderr = proc.stderr.read(4096) if proc.stderr else b""
+                log.warning(
+                    "Stream produced 0 bytes; ffmpeg stderr: %s",
+                    stderr.decode(errors="replace") if stderr else "(empty)",
+                )
 
 
 # ------------------------------------------------------------------ #
