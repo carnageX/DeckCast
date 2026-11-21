@@ -3,6 +3,7 @@ import {
   ButtonItem,
   PanelSection,
   PanelSectionRow,
+  TextInput,
   staticClasses,
 } from "@decky/ui";
 import {
@@ -43,6 +44,8 @@ function Content() {
   const [activeDevice, setActiveDevice] = useState<string | undefined>();
   const [error, setError] = useState<string | undefined>();
   const [busy, setBusy] = useState(false);
+  const [manualIp, setManualIp] = useState("");
+  const [manualPort, setManualPort] = useState("8009");
 
   const scan = async () => {
     setScanning(true);
@@ -94,6 +97,43 @@ function Content() {
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       setError(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const castToManual = async () => {
+    const host = manualIp.trim();
+    const port = parseInt(manualPort, 10) || 8009;
+    if (!host) {
+      setError("Enter an IP address first.");
+      return;
+    }
+    setBusy(true);
+    setError(undefined);
+    const manual: CastDevice = {
+      name: host,
+      full_name: host,
+      friendly_name: host,
+      model: "Chromecast (manual)",
+      host,
+      port,
+    };
+    try {
+      await start_casting(manual as unknown as Record<string, unknown>);
+      setCasting(true);
+      setActiveDevice(host);
+      toaster.toast({
+        title: "Casting started",
+        body: `Screen is now mirrored to ${host}:${port}`,
+      });
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      toaster.toast({
+        title: "Failed to start casting",
+        body: msg,
+      });
     } finally {
       setBusy(false);
     }
@@ -170,6 +210,34 @@ function Content() {
             }
             disabled={!casting}
             highlightOnFocus={false}
+          />
+        </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title="Manual connection (skip discovery)">
+        <PanelSectionRow>
+          <TextInput
+            value={manualIp}
+            onChange={(v: string) => setManualIp(v)}
+            placeholder="192.168.1.174"
+            label="Chromecast IP address"
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <TextInput
+            value={manualPort}
+            onChange={(v: string) => setManualPort(v)}
+            placeholder="8009"
+            label="Port (default 8009)"
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            label="Cast to this IP"
+            description="Connects directly, bypassing mDNS discovery. Use this if the Chromecast doesn't appear in the list above."
+            disabled={busy || !manualIp.trim()}
+            onClick={() => castToManual().catch(() => {})}
           />
         </PanelSectionRow>
       </PanelSection>
