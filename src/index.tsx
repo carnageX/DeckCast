@@ -3,7 +3,7 @@ import {
   ButtonItem,
   PanelSection,
   PanelSectionRow,
-  TextInput,
+  TextField,
   staticClasses,
 } from "@decky/ui";
 import {
@@ -216,19 +216,20 @@ function Content() {
 
       <PanelSection title="Manual connection (skip discovery)">
         <PanelSectionRow>
-          <TextInput
+          <TextField
             value={manualIp}
-            onChange={(v: string) => setManualIp(v)}
+            onChange={(e) => setManualIp(e.target.value)}
             placeholder="192.168.1.174"
             label="Chromecast IP address"
           />
         </PanelSectionRow>
         <PanelSectionRow>
-          <TextInput
+          <TextField
             value={manualPort}
-            onChange={(v: string) => setManualPort(v)}
+            onChange={(e) => setManualPort(e.target.value)}
             placeholder="8009"
             label="Port (default 8009)"
+            mustBeNumeric
           />
         </PanelSectionRow>
         <PanelSectionRow>
