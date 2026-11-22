@@ -1,5 +1,7 @@
 # DeckCast
 
+[![Build & Release](https://github.com/carnageX/DeckCast/actions/workflows/build-release.yml/badge.svg)](https://github.com/carnageX/DeckCast/actions/workflows/build-release.yml)
+
 Cast the **Steam Deck's screen (and audio)** to a **standard Chromecast**
 (not a Chromecast with Google TV).
 
