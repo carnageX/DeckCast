@@ -102,6 +102,15 @@ class Plugin:
         log.info("deckcast plugin loaded; waiting for user action")
         self._main_task = asyncio.current_task()
 
+        # Start the stream server immediately so /debug/frame and /status
+        # are available without first initiating a cast.
+        if not stream_mod.StreamServer.is_running():
+            try:
+                stream_mod.StreamServer.start()
+                log.info("Stream server started at plugin load")
+            except Exception:
+                log.exception("Failed to start stream server at plugin load")
+
     async def _unload(self):
         log.info("deckcast plugin unloading")
         await self.stop_casting()
