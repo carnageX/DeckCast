@@ -84,18 +84,26 @@ def _build_pipeline() -> list:
         ]
 
     # Linux / Steam Deck: real pipeline.
+    #
+    # The Steam Deck runs SteamOS 3 (Arch-based) with a Wayland compositor.
+    # kmsgrab captures the KMS framebuffer — which on the Deck may be blank
+    # because the compositor (Sway) renders to its own buffer.
+    #
+    # The fix: use x11grab via XWayland (display :1) which CAN read the
+    # compositor's output.  The Steam Deck's XWayland display is :1.
     audio_cmd = (
         'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
         'ffmpeg -loglevel warning -f pulse -ac 2 -i 0 -f wav pipe:1"'
     )
     video_cmd = (
-        "ffmpeg -loglevel warning "
-        "-framerate 60 -device /dev/dri/card0 -f kmsgrab -i - "
-        "-f wav -i pipe:0 "
-        "-vaapi_device /dev/dri/renderD128 "
-        "-vf hwmap=derive_device=vaapi,scale_vaapi=format=nv12 "
-        "-c:v h264_vaapi -bf 1 -c:a aac -b:a 128k "
-        "-f mpegts pipe:1"
+        'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; export DISPLAY=:1; '
+        'ffmpeg -loglevel warning '
+        '-framerate 60 -f x11grab -video_size 1280x800 -i :1 '
+        '-f wav -i pipe:0 '
+        '-vaapi_device /dev/dri/renderD128 '
+        '-vf hwmap=derive_device=vaapi,scale_vaapi=format=nv12 '
+        '-c:v h264_vaapi -bf 1 -c:a aac -b:a 128k '
+        '-f mpegts pipe:1"'
     )
     remux_cmd = (
         "ffmpeg -loglevel warning -f mpegts -i pipe: "
@@ -184,6 +192,54 @@ class _StreamHandler(BaseHTTPRequestHandler):
                 "ffmpeg": shutil.which("ffmpeg"),
                 "ip": get_local_ip(),
             })
+            return
+
+        if self.path == "/debug/frame":
+            # Capture a single PNG frame using x11grab and return it.
+            # This helps diagnose whether the capture is actually seeing
+            # the screen content or just black frames.
+            try:
+                proc = subprocess.run(
+                    [
+                        "sh", "-c",
+                        'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
+                        'export DISPLAY=:1; '
+                        'ffmpeg -y -loglevel error '
+                        '-f x11grab -video_size 1280x800 -i :1 '
+                        '-frames:v 1 /tmp/deckcast_debug_frame.png"'
+                    ],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+                )
+                if proc.returncode != 0:
+                    # x11grab failed — try kmsgrab
+                    proc = subprocess.run(
+                        [
+                            "sh", "-c",
+                            'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
+                            'ffmpeg -y -loglevel error '
+                            '-framerate 1 -device /dev/dri/card0 -f kmsgrab -i - '
+                            '-frames:v 1 -vf "hwmap=derive_device=vaapi,scale_vaapi=format=nv12" '
+                            '/tmp/deckcast_debug_frame.png"'
+                        ],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+                    )
+                if os.path.exists("/tmp/deckcast_debug_frame.png"):
+                    with open("/tmp/deckcast_debug_frame.png", "rb") as f:
+                        png = f.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                else:
+                    self._send_json(500, {
+                        "error": "failed to capture frame",
+                        "stderr": proc.stderr.decode(errors="replace")[:500],
+                    })
+            except subprocess.TimeoutExpired:
+                self._send_json(504, {"error": "frame capture timed out"})
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
             return
 
         if self.path not in ("/live", "/"):
