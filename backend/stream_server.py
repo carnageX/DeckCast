@@ -198,6 +198,9 @@ class _StreamHandler(BaseHTTPRequestHandler):
             # Capture a single PNG frame and return it.
             # Try multiple methods and report which works.
             methods = [
+                ("grim",
+                 'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
+                 'grim /tmp/deckcast_debug_frame.png"'),
                 ("x11grab", 
                  'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
                  'export DISPLAY=:1; '
@@ -208,11 +211,6 @@ class _StreamHandler(BaseHTTPRequestHandler):
                  'ffmpeg -y -loglevel error -f kmsgrab -i - '
                  '-frames:v 1 -vf "hwmap=derive_device=vaapi,scale_vaapi=format=nv12" '
                  '/tmp/deckcast_debug_frame.png"'),
-                ("x11grab_display0",
-                 'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
-                 'export DISPLAY=:0; '
-                 'ffmpeg -y -loglevel error -f x11grab -video_size 1280x800 -i :0 '
-                 '-frames:v 1 /tmp/deckcast_debug_frame.png"'),
             ]
             
             results = []
