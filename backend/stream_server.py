@@ -195,51 +195,60 @@ class _StreamHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/debug/frame":
-            # Capture a single PNG frame using x11grab and return it.
-            # This helps diagnose whether the capture is actually seeing
-            # the screen content or just black frames.
-            try:
-                proc = subprocess.run(
-                    [
-                        "sh", "-c",
-                        'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
-                        'export DISPLAY=:1; '
-                        'ffmpeg -y -loglevel error '
-                        '-f x11grab -video_size 1280x800 -i :1 '
-                        '-frames:v 1 /tmp/deckcast_debug_frame.png"'
-                    ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
-                )
-                if proc.returncode != 0:
-                    # x11grab failed — try kmsgrab
+            # Capture a single PNG frame and return it.
+            # Try multiple methods and report which works.
+            methods = [
+                ("x11grab", 
+                 'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
+                 'export DISPLAY=:1; '
+                 'ffmpeg -y -loglevel error -f x11grab -video_size 1280x800 -i :1 '
+                 '-frames:v 1 /tmp/deckcast_debug_frame.png"'),
+                ("kmsgrab",
+                 'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
+                 'ffmpeg -y -loglevel error -f kmsgrab -i - '
+                 '-frames:v 1 -vf "hwmap=derive_device=vaapi,scale_vaapi=format=nv12" '
+                 '/tmp/deckcast_debug_frame.png"'),
+                ("x11grab_display0",
+                 'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
+                 'export DISPLAY=:0; '
+                 'ffmpeg -y -loglevel error -f x11grab -video_size 1280x800 -i :0 '
+                 '-frames:v 1 /tmp/deckcast_debug_frame.png"'),
+            ]
+            
+            results = []
+            success = False
+            for name, cmd in methods:
+                try:
                     proc = subprocess.run(
-                        [
-                            "sh", "-c",
-                            'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
-                            'ffmpeg -y -loglevel error '
-                            '-framerate 1 -device /dev/dri/card0 -f kmsgrab -i - '
-                            '-frames:v 1 -vf "hwmap=derive_device=vaapi,scale_vaapi=format=nv12" '
-                            '/tmp/deckcast_debug_frame.png"'
-                        ],
+                        ["sh", "-c", cmd],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
                     )
-                if os.path.exists("/tmp/deckcast_debug_frame.png"):
-                    with open("/tmp/deckcast_debug_frame.png", "rb") as f:
-                        png = f.read()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/png")
-                    self.send_header("Content-Length", str(len(png)))
-                    self.end_headers()
-                    self.wfile.write(png)
-                else:
-                    self._send_json(500, {
-                        "error": "failed to capture frame",
-                        "stderr": proc.stderr.decode(errors="replace")[:500],
-                    })
-            except subprocess.TimeoutExpired:
-                self._send_json(504, {"error": "frame capture timed out"})
-            except Exception as e:
-                self._send_json(500, {"error": str(e)})
+                    stderr = proc.stderr.decode(errors="replace")[:300]
+                    if os.path.exists("/tmp/deckcast_debug_frame.png"):
+                        results.append(f"{name}: OK")
+                        success = True
+                        break
+                    else:
+                        results.append(f"{name}: FAILED ({stderr})")
+                        # Clean up partial file
+                        with contextlib.suppress(Exception):
+                            os.unlink("/tmp/deckcast_debug_frame.png")
+                except Exception as e:
+                    results.append(f"{name}: ERROR ({e})")
+            
+            if success:
+                with open("/tmp/deckcast_debug_frame.png", "rb") as f:
+                    png = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png)))
+                self.end_headers()
+                self.wfile.write(png)
+            else:
+                self._send_json(500, {
+                    "error": "all capture methods failed",
+                    "details": results,
+                })
             return
 
         if self.path not in ("/live", "/"):
