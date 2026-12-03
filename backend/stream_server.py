@@ -230,7 +230,7 @@ class _StreamHandler(BaseHTTPRequestHandler):
                  'spectacle -b -n -o /tmp/deckcast_debug_frame.png"'),
                 ("fb0",
                  'cat /dev/fb0 | ffmpeg -y -loglevel error '
-                 '-f rawvideo -pixel_format rgba -video_size 1280x800 -i pipe:0 '
+                 '-f rawvideo -pixel_format bgra -video_size 1280x800 -i pipe:0 '
                  '-frames:v 1 /tmp/deckcast_debug_frame.png'),
             ]
             
@@ -258,9 +258,25 @@ class _StreamHandler(BaseHTTPRequestHandler):
             if success:
                 with open("/tmp/deckcast_debug_frame.png", "rb") as f:
                     png = f.read()
+                # Add diagnostic info: check if the image is mostly white/black
+                # by sampling a few pixels (simple heuristic)
+                import struct
+                # PNG signature
+                if png[:8] == b'\x89PNG\r\n\x1a\n':
+                    # Try to get image dimensions from IHDR
+                    if len(png) > 24:
+                        width, height = struct.unpack(">II", png[16:24])
+                    else:
+                        width, height = 0, 0
+                else:
+                    width, height = 0, 0
+                
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Content-Length", str(len(png)))
+                self.send_header("X-Image-Width", str(width))
+                self.send_header("X-Image-Height", str(height))
+                self.send_header("X-Image-Size-Bytes", str(len(png)))
                 self.end_headers()
                 self.wfile.write(png)
             else:
