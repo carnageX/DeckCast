@@ -85,49 +85,61 @@ def _build_pipeline() -> list:
 
     # Linux / Steam Deck: real pipeline.
     #
-    # SteamOS 3 uses KWin (Wayland/Plasma).  x11grab, kmsgrab, and fb0 all
-    # fail to capture the real compositor output.  The reliable method is to
-    # use `spectacle` (KDE's screenshot tool) which CAN capture the Wayland
-    # compositor output.
+    # SteamOS 3 uses KWin (Wayland/Plasma).  The reliable capture method is
+    # `spectacle` (KDE's screenshot tool) which CAN capture the Wayland
+    # compositor output.  It must run as the deck user with the right
+    # environment (XDG_RUNTIME_DIR, WAYLAND_DISPLAY).
     #
     # Pipeline:
-    #   1. spectacle captures frames at 30fps → PNG files → ffmpeg
-    #   2. PipeWire/PulseAudio capture → wav → ffmpeg (second input)
-    #   3. Encode H.264 (vaapi) + AAC
-    #   4. Remux to fragmented MP4
+    #   1. spectacle captures frames at ~20fps → PNG files in a temp dir
+    #   2. ffmpeg reads the PNG sequence (image2 demuxer) + PulseAudio
+    #   3. Encode H.264 (VA-API) + AAC → MPEG-TS → fragmented MP4
     #
-    # The shell script:
-    #   - runs spectacle in a loop, capturing frames at 30fps to /tmp
-    #   - runs ffmpeg with image2 demuxer (reading PNGs) + pulse audio
-    #   - pipes the encoded stream to a second ffmpeg for MP4 remux
+    # We return a list of (args, env) tuples; start_capture() will launch
+    # them.  But the simplest approach: build a single shell script that
+    # uses `setpriv` or direct exec with the right UID/GID.
+    #
+    # Since the plugin runs as root (Decky loader), we can use
+    # `setpriv --reuid=deck --regid=deck --init-groups` to drop
+    # privileges for spectacle and ffmpeg.
     pipeline_script = r"""
+set -e
 FRAME_DIR="/tmp/deckcast_frames"
 mkdir -p "$FRAME_DIR"
 rm -f "$FRAME_DIR"/*.png
 
-# Video: capture frames using spectacle at 30fps (background)
+# Get deck user ID
+DECK_UID=$(id -u deck)
+DECK_GID=$(id -g deck)
+
+# Video: capture frames using spectacle at ~20fps (background)
 (
   i=0
   while true; do
     FILE=$(printf "%s/frame_%05d.png" "$FRAME_DIR" $i)
-    runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; \
-      export WAYLAND_DISPLAY=wayland-0; \
-      spectacle -b -n -o '$FILE'" 2>/dev/null
+    setpriv --reuid=$DECK_UID --regid=$DECK_GID --init-groups \
+      env XDG_RUNTIME_DIR=/run/user/1000 \
+          WAYLAND_DISPLAY=wayland-0 \
+          HOME=/home/deck \
+      spectacle -b -n -o "$FILE" 2>/dev/null || true
     i=$((i+1))
-    sleep 0.033
+    sleep 0.05
   done
 ) &
 CAP_PID=$!
 
-# Audio + Video → H.264 + AAC → MPEG-TS
-runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; \
+# Audio + Video → H.264 + AAC → MPEG-TS → MP4
+setpriv --reuid=$DECK_UID --regid=$DECK_GID --init-groups \
+  env XDG_RUNTIME_DIR=/run/user/1000 \
+      WAYLAND_DISPLAY=wayland-0 \
+      HOME=/home/deck \
   ffmpeg -loglevel warning \
-    -framerate 30 -i '$FRAME_DIR/frame_%05d.png' \
+    -framerate 20 -i "$FRAME_DIR/frame_%05d.png" \
     -f pulse -ac 2 -i 0 \
     -vaapi_device /dev/dri/renderD128 \
     -vf hwmap=derive_device=vaapi,scale_vaapi=format=nv12 \
     -c:v h264_vaapi -bf 1 -c:a aac -b:a 128k \
-    -f mpegts pipe:1" | \
+    -f mpegts pipe:1 | \
   ffmpeg -loglevel warning -f mpegts -i pipe:0 \
     -c copy -bsf:v h264_mp4toannexb \
     -movflags frag_keyframe+empty_moov \
@@ -135,7 +147,7 @@ runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; \
     -f mp4 pipe:1
 
 # Cleanup
-kill $CAP_PID 2>/dev/null
+kill $CAP_PID 2>/dev/null || true
 rm -rf "$FRAME_DIR"
 """
     return ["sh", "-c", pipeline_script]
@@ -221,70 +233,63 @@ class _StreamHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/debug/frame":
-            # Capture a single PNG frame and return it.
-            # Try multiple methods and report which works.
-            methods = [
-                ("spectacle",
-                 'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
-                 'export WAYLAND_DISPLAY=wayland-0; '
-                 'spectacle -b -n -o /tmp/deckcast_debug_frame.png"'),
-                ("fb0",
-                 'cat /dev/fb0 | ffmpeg -y -loglevel error '
-                 '-f rawvideo -pixel_format bgra -video_size 1280x800 -i pipe:0 '
-                 '-frames:v 1 /tmp/deckcast_debug_frame.png'),
-            ]
-            
-            results = []
-            success = False
-            for name, cmd in methods:
-                try:
-                    proc = subprocess.run(
-                        ["sh", "-c", cmd],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
-                    )
-                    stderr = proc.stderr.decode(errors="replace")[:300]
-                    if os.path.exists("/tmp/deckcast_debug_frame.png"):
-                        results.append(f"{name}: OK")
-                        success = True
-                        break
-                    else:
-                        results.append(f"{name}: FAILED ({stderr})")
-                        # Clean up partial file
-                        with contextlib.suppress(Exception):
-                            os.unlink("/tmp/deckcast_debug_frame.png")
-                except Exception as e:
-                    results.append(f"{name}: ERROR ({e})")
-            
-            if success:
-                with open("/tmp/deckcast_debug_frame.png", "rb") as f:
-                    png = f.read()
-                # Add diagnostic info: check if the image is mostly white/black
-                # by sampling a few pixels (simple heuristic)
-                import struct
-                # PNG signature
-                if png[:8] == b'\x89PNG\r\n\x1a\n':
-                    # Try to get image dimensions from IHDR
-                    if len(png) > 24:
-                        width, height = struct.unpack(">II", png[16:24])
-                    else:
-                        width, height = 0, 0
+            # Capture a single PNG frame using spectacle as the deck user.
+            # spectacle works (verified manually) — the problem was that
+            # `runuser -l deck` failed from the plugin process. Using
+            # subprocess.run(user=..., group=...) is the proper way.
+            import pwd, grp
+            try:
+                deck_uid = pwd.getpwnam("deck").pw_uid
+                deck_gid = grp.getgrnam("deck").gr_gid
+            except KeyError:
+                deck_uid = deck_gid = os.getuid()
+
+            out_path = "/tmp/deckcast_debug_frame.png"
+            with contextlib.suppress(Exception):
+                os.unlink(out_path)
+
+            env = {
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+                "WAYLAND_DISPLAY": "wayland-0",
+                "HOME": "/home/deck",
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+            }
+
+            try:
+                proc = subprocess.run(
+                    ["spectacle", "-b", "-n", "-o", out_path],
+                    env=env,
+                    user=deck_uid,
+                    group=deck_gid,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+                )
+                stderr = proc.stderr.decode(errors="replace")[:300]
+                if os.path.exists(out_path):
+                    file_size = os.path.getsize(out_path)
+                    log.info("Debug frame: spectacle OK (%d bytes)", file_size)
+                    with open(out_path, "rb") as f:
+                        png = f.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                    return
                 else:
-                    width, height = 0, 0
-                
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Content-Length", str(len(png)))
-                self.send_header("X-Image-Width", str(width))
-                self.send_header("X-Image-Height", str(height))
-                self.send_header("X-Image-Size-Bytes", str(len(png)))
-                self.end_headers()
-                self.wfile.write(png)
-            else:
+                    log.warning("Debug frame: spectacle no output: %s", stderr)
+                    self._send_json(500, {
+                        "error": "spectacle produced no file",
+                        "stderr": stderr,
+                        "returncode": proc.returncode,
+                    })
+                    return
+            except Exception as e:
+                log.error("Debug frame: spectacle exception: %s", e)
                 self._send_json(500, {
-                    "error": "all capture methods failed",
-                    "details": results,
+                    "error": str(e),
+                    "hint": "spectacle may not have run as the deck user",
                 })
-            return
+                return
 
         if self.path not in ("/live", "/"):
             self.send_error(404)
