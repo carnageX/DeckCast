@@ -85,39 +85,44 @@ def _build_pipeline() -> list:
 
     # Linux / Steam Deck: real pipeline.
     #
-    # SteamOS 3 uses KWin (Wayland/Plasma).  x11grab and kmsgrab both fail
-    # to capture the real compositor output.  The reliable method is to
-    # read /dev/fb0 (the Linux framebuffer) directly — it is 1280x800 RGBA.
+    # SteamOS 3 uses KWin (Wayland/Plasma).  x11grab, kmsgrab, and fb0 all
+    # fail to capture the real compositor output.  The reliable method is to
+    # use `spectacle` (KDE's screenshot tool) which CAN capture the Wayland
+    # compositor output.
     #
     # Pipeline:
-    #   1. Read /dev/fb0 at 30fps → raw RGBA → ffmpeg stdin
+    #   1. spectacle captures frames at 30fps → PNG files → ffmpeg
     #   2. PipeWire/PulseAudio capture → wav → ffmpeg (second input)
     #   3. Encode H.264 (vaapi) + AAC
     #   4. Remux to fragmented MP4
     #
     # The shell script:
-    #   - opens /dev/fb0 in a loop at 30fps, writing raw RGBA to a FIFO
-    #   - runs ffmpeg with two inputs: the FIFO (video) and pulse (audio)
+    #   - runs spectacle in a loop, capturing frames at 30fps to /tmp
+    #   - runs ffmpeg with image2 demuxer (reading PNGs) + pulse audio
     #   - pipes the encoded stream to a second ffmpeg for MP4 remux
     pipeline_script = r"""
-FB_FIFO="/tmp/deckcast_fb_fifo"
-mkdir -p /tmp/deckcast
-rm -f "$FB_FIFO"
-mkfifo "$FB_FIFO"
+FRAME_DIR="/tmp/deckcast_frames"
+mkdir -p "$FRAME_DIR"
+rm -f "$FRAME_DIR"/*.png
 
-# Video: read framebuffer at 30fps into the FIFO (background)
+# Video: capture frames using spectacle at 30fps (background)
 (
+  i=0
   while true; do
-    cat /dev/fb0 > "$FB_FIFO"
+    FILE=$(printf "%s/frame_%05d.png" "$FRAME_DIR" $i)
+    runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; \
+      export WAYLAND_DISPLAY=wayland-0; \
+      spectacle -b -n -o '$FILE'" 2>/dev/null
+    i=$((i+1))
     sleep 0.033
   done
 ) &
-FB_PID=$!
+CAP_PID=$!
 
 # Audio + Video → H.264 + AAC → MPEG-TS
 runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; \
   ffmpeg -loglevel warning \
-    -f rawvideo -pixel_format rgba -video_size 1280x800 -framerate 30 -i '$FB_FIFO' \
+    -framerate 30 -i '$FRAME_DIR/frame_%05d.png' \
     -f pulse -ac 2 -i 0 \
     -vaapi_device /dev/dri/renderD128 \
     -vf hwmap=derive_device=vaapi,scale_vaapi=format=nv12 \
@@ -130,8 +135,8 @@ runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; \
     -f mp4 pipe:1
 
 # Cleanup
-kill $FB_PID 2>/dev/null
-rm -f "$FB_FIFO"
+kill $CAP_PID 2>/dev/null
+rm -rf "$FRAME_DIR"
 """
     return ["sh", "-c", pipeline_script]
 
@@ -219,20 +224,14 @@ class _StreamHandler(BaseHTTPRequestHandler):
             # Capture a single PNG frame and return it.
             # Try multiple methods and report which works.
             methods = [
+                ("spectacle",
+                 'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
+                 'export WAYLAND_DISPLAY=wayland-0; '
+                 'spectacle -b -n -o /tmp/deckcast_debug_frame.png"'),
                 ("fb0",
                  'cat /dev/fb0 | ffmpeg -y -loglevel error '
                  '-f rawvideo -pixel_format rgba -video_size 1280x800 -i pipe:0 '
                  '-frames:v 1 /tmp/deckcast_debug_frame.png'),
-                ("x11grab",
-                 'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
-                 'export DISPLAY=:0; '
-                 'ffmpeg -y -loglevel error -f x11grab -video_size 1280x800 -i :0 '
-                 '-frames:v 1 /tmp/deckcast_debug_frame.png"'),
-                ("kmsgrab",
-                 'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
-                 'ffmpeg -y -loglevel error -f kmsgrab -i - '
-                 '-frames:v 1 -vf "hwmap=derive_device=vaapi,scale_vaapi=format=nv12" '
-                 '/tmp/deckcast_debug_frame.png"'),
             ]
             
             results = []
