@@ -38,6 +38,8 @@ log = logging.getLogger(__name__)
 
 DEFAULT_PORT = 8069
 
+from . import portal_capture  # noqa: E402  (local import, keeps deps explicit)
+
 
 def get_local_ip() -> str:
     """Best-effort discovery of the Deck's LAN IP.
@@ -233,63 +235,24 @@ class _StreamHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/debug/frame":
-            # Capture a single PNG frame using spectacle as the deck user.
-            # spectacle works (verified manually) — the problem was that
-            # `runuser -l deck` failed from the plugin process. Using
-            # subprocess.run(user=..., group=...) is the proper way.
-            import pwd, grp
-            try:
-                deck_uid = pwd.getpwnam("deck").pw_uid
-                deck_gid = grp.getgrnam("deck").gr_gid
-            except KeyError:
-                deck_uid = deck_gid = os.getuid()
-
-            out_path = "/tmp/deckcast_debug_frame.png"
-            with contextlib.suppress(Exception):
-                os.unlink(out_path)
-
-            env = {
-                "XDG_RUNTIME_DIR": "/run/user/1000",
-                "WAYLAND_DISPLAY": "wayland-0",
-                "HOME": "/home/deck",
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
-            }
-
-            try:
-                proc = subprocess.run(
-                    ["spectacle", "-b", "-n", "-o", out_path],
-                    env=env,
-                    user=deck_uid,
-                    group=deck_gid,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
-                )
-                stderr = proc.stderr.decode(errors="replace")[:300]
-                if os.path.exists(out_path):
-                    file_size = os.path.getsize(out_path)
-                    log.info("Debug frame: spectacle OK (%d bytes)", file_size)
-                    with open(out_path, "rb") as f:
-                        png = f.read()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/png")
-                    self.send_header("Content-Length", str(len(png)))
-                    self.end_headers()
-                    self.wfile.write(png)
-                    return
-                else:
-                    log.warning("Debug frame: spectacle no output: %s", stderr)
-                    self._send_json(500, {
-                        "error": "spectacle produced no file",
-                        "stderr": stderr,
-                        "returncode": proc.returncode,
-                    })
-                    return
-            except Exception as e:
-                log.error("Debug frame: spectacle exception: %s", e)
+            # One-shot capture via spectacle (the Deck's only reliable path).
+            # portal_capture.grab_frame_png() runs spectacle as the deck user
+            # with the correct session env and returns the PNG bytes.
+            png = portal_capture.grab_frame_png(timeout=20)
+            if png:
+                log.info("Debug frame: captured %d bytes", len(png))
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png)))
+                self.end_headers()
+                self.wfile.write(png)
+            else:
+                log.warning("Debug frame: capture failed")
                 self._send_json(500, {
-                    "error": str(e),
-                    "hint": "spectacle may not have run as the deck user",
+                    "error": "screen capture failed",
+                    "hint": "spectacle could not produce a frame",
                 })
-                return
+            return
 
         if self.path not in ("/live", "/"):
             self.send_error(404)
