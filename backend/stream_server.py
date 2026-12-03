@@ -85,34 +85,55 @@ def _build_pipeline() -> list:
 
     # Linux / Steam Deck: real pipeline.
     #
-    # The Steam Deck runs SteamOS 3 (Arch-based) with a Wayland compositor.
-    # kmsgrab captures the KMS framebuffer — which on the Deck may be blank
-    # because the compositor (Sway) renders to its own buffer.
+    # SteamOS 3 uses KWin (Wayland/Plasma).  x11grab and kmsgrab both fail
+    # to capture the real compositor output.  The reliable method is to
+    # read /dev/fb0 (the Linux framebuffer) directly — it is 1280x800 RGBA.
     #
-    # The fix: use x11grab via XWayland (display :1) which CAN read the
-    # compositor's output.  The Steam Deck's XWayland display is :1.
-    audio_cmd = (
-        'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
-        'ffmpeg -loglevel warning -f pulse -ac 2 -i 0 -f wav pipe:1"'
-    )
-    video_cmd = (
-        'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; export DISPLAY=:1; '
-        'ffmpeg -loglevel warning '
-        '-framerate 60 -f x11grab -video_size 1280x800 -i :1 '
-        '-f wav -i pipe:0 '
-        '-vaapi_device /dev/dri/renderD128 '
-        '-vf hwmap=derive_device=vaapi,scale_vaapi=format=nv12 '
-        '-c:v h264_vaapi -bf 1 -c:a aac -b:a 128k '
-        '-f mpegts pipe:1"'
-    )
-    remux_cmd = (
-        "ffmpeg -loglevel warning -f mpegts -i pipe: "
-        "-c copy -bsf:v h264_mp4toannexb "
-        "-movflags frag_keyframe+empty_moov "
-        "-max_muxing_queue_size 9999 "
-        "-f mp4 pipe:1"
-    )
-    return ["sh", "-c", f'{audio_cmd} | {video_cmd} | {remux_cmd}']
+    # Pipeline:
+    #   1. Read /dev/fb0 at 30fps → raw RGBA → ffmpeg stdin
+    #   2. PipeWire/PulseAudio capture → wav → ffmpeg (second input)
+    #   3. Encode H.264 (vaapi) + AAC
+    #   4. Remux to fragmented MP4
+    #
+    # The shell script:
+    #   - opens /dev/fb0 in a loop at 30fps, writing raw RGBA to a FIFO
+    #   - runs ffmpeg with two inputs: the FIFO (video) and pulse (audio)
+    #   - pipes the encoded stream to a second ffmpeg for MP4 remux
+    pipeline_script = r"""
+FB_FIFO="/tmp/deckcast_fb_fifo"
+mkdir -p /tmp/deckcast
+rm -f "$FB_FIFO"
+mkfifo "$FB_FIFO"
+
+# Video: read framebuffer at 30fps into the FIFO (background)
+(
+  while true; do
+    cat /dev/fb0 > "$FB_FIFO"
+    sleep 0.033
+  done
+) &
+FB_PID=$!
+
+# Audio + Video → H.264 + AAC → MPEG-TS
+runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; \
+  ffmpeg -loglevel warning \
+    -f rawvideo -pixel_format rgba -video_size 1280x800 -framerate 30 -i '$FB_FIFO' \
+    -f pulse -ac 2 -i 0 \
+    -vaapi_device /dev/dri/renderD128 \
+    -vf hwmap=derive_device=vaapi,scale_vaapi=format=nv12 \
+    -c:v h264_vaapi -bf 1 -c:a aac -b:a 128k \
+    -f mpegts pipe:1" | \
+  ffmpeg -loglevel warning -f mpegts -i pipe:0 \
+    -c copy -bsf:v h264_mp4toannexb \
+    -movflags frag_keyframe+empty_moov \
+    -max_muxing_queue_size 9999 \
+    -f mp4 pipe:1
+
+# Cleanup
+kill $FB_PID 2>/dev/null
+rm -f "$FB_FIFO"
+"""
+    return ["sh", "-c", pipeline_script]
 
 
 def start_capture() -> Optional[subprocess.Popen]:
@@ -198,13 +219,14 @@ class _StreamHandler(BaseHTTPRequestHandler):
             # Capture a single PNG frame and return it.
             # Try multiple methods and report which works.
             methods = [
-                ("grim",
+                ("fb0",
+                 'cat /dev/fb0 | ffmpeg -y -loglevel error '
+                 '-f rawvideo -pixel_format rgba -video_size 1280x800 -i pipe:0 '
+                 '-frames:v 1 /tmp/deckcast_debug_frame.png'),
+                ("x11grab",
                  'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
-                 'grim /tmp/deckcast_debug_frame.png"'),
-                ("x11grab", 
-                 'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
-                 'export DISPLAY=:1; '
-                 'ffmpeg -y -loglevel error -f x11grab -video_size 1280x800 -i :1 '
+                 'export DISPLAY=:0; '
+                 'ffmpeg -y -loglevel error -f x11grab -video_size 1280x800 -i :0 '
                  '-frames:v 1 /tmp/deckcast_debug_frame.png"'),
                 ("kmsgrab",
                  'runuser -l deck -c "export XDG_RUNTIME_DIR=/run/user/1000; '
