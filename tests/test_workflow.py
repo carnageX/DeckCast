@@ -99,20 +99,29 @@ class WorkflowStructure(unittest.TestCase):
                       "build-and-release must `needs` build-grim")
 
         steps = self.data["jobs"]["build-and-release"]["steps"]
-        # (a) The standard cross-job transfer must be present.
-        dl = next((s for s in steps if s.get("name") == "Download grim asset"), None)
-        self.assertIsNotNone(dl, "no 'Download grim asset' step in build-and-release")
+        # (a) The standard cross-job transfer must be present (now used to
+        # BUNDLE the grim into the zip, plus still keep the asset for upload).
+        dl = next((s for s in steps if s.get("name") == "Download grim artifact"), None)
+        self.assertIsNotNone(dl, "no 'Download grim artifact' step in build-and-release")
         self.assertIn("actions/download-artifact", dl.get("uses", ""),
-                      "Download grim asset must use actions/download-artifact")
+                      "Download grim artifact must use actions/download-artifact")
         self.assertEqual(dl["with"]["name"], "grim-linux-x86_64",
                          "must download the artifact named 'grim-linux-x86_64'")
 
-        # (b) The Create Release step must fail (not warn) when the asset is absent.
-        rel = next(s for s in steps if s.get("name") == "Create Release")
-        self.assertIn("grim-linux-x86_64.tar.gz", rel["run"],
-                      "Create Release must reference the grim asset filename")
-        self.assertIn("exit 1", rel["run"],
-                      "Create Release must hard-fail if the grim asset is missing")
+        # (b) A guard must hard-fail (not warn) when the asset is absent, so we
+        # never ship a release without the grim asset (still uploaded alongside
+        # the copy bundled inside the zip).
+        guard = next(s for s in steps if s.get("name") == "Verify grim asset present")
+        self.assertIn("grim-linux-x86_64.tar.gz", guard["run"],
+                      "guard must reference the grim asset filename")
+        self.assertIn("exit 1", guard["run"],
+                      "guard must hard-fail if the grim asset is missing")
+
+        # (c) The package step must pass --bin-dir so the grim is bundled into
+        # the zip (the reliable path on the Deck, where the downloader is broken).
+        pkg = next(s for s in steps if s.get("name") == "Package plugin")
+        self.assertIn("--bin-dir", pkg["run"],
+                      "Package plugin must bundle the grim via --bin-dir")
 
     def test_asset_named_after_release_tag(self):
         # The shipped asset must be named after the RELEASE TAG so a prerelease

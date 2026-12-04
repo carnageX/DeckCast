@@ -24,10 +24,26 @@ class TestArchGate(unittest.TestCase):
 
 class TestFindGrim(unittest.TestCase):
     def test_no_grim_returns_none_when_absent(self):
-        # Force both the system and local lookups to fail.
-        with unittest.mock.patch.object(bf, "_system_grim", return_value=None), \
+        # Force all three lookups (bundled, system, local) to fail.
+        with unittest.mock.patch.object(bf, "_bundled_ok", return_value=None), \
+             unittest.mock.patch.object(bf, "_system_grim", return_value=None), \
              unittest.mock.patch.object(bf, "_local_ok", return_value=None):
             self.assertIsNone(bf.find_grim())
+
+    def test_bundled_grim_is_preferred(self):
+        """The grim bundled inside the plugin zip (assets/bin/grim) is the
+        PRIMARY source — it needs no network, which matters because the Deck's
+        TLS/proxy environment breaks the first-run downloader.  So a bundled
+        copy wins over both a system grim and a downloaded one."""
+        with unittest.mock.patch.object(bf, "_bundled_ok", return_value="/plugin/assets/bin/grim"), \
+             unittest.mock.patch.object(bf, "_system_grim", return_value="/usr/bin/grim"), \
+             unittest.mock.patch.object(bf, "_local_ok", return_value="/home/x/bin/grim"):
+            self.assertEqual(bf.find_grim(), "/plugin/assets/bin/grim")
+
+    def test_bundled_absent_falls_back_to_system(self):
+        with unittest.mock.patch.object(bf, "_bundled_ok", return_value=None), \
+             unittest.mock.patch.object(bf, "_system_grim", return_value="/usr/bin/grim"):
+            self.assertEqual(bf.find_grim(), "/usr/bin/grim")
 
     def test_system_grim_wins_over_local(self):
         with unittest.mock.patch.object(bf, "_system_grim", return_value="/usr/bin/grim"), \

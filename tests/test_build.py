@@ -24,6 +24,8 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BUILD_SCRIPT = PROJECT_ROOT / "build.py"
+# Make build.py importable so tests can call package_zip() directly.
+sys.path.insert(0, str(PROJECT_ROOT))
 
 
 class TestPackaging(unittest.TestCase):
@@ -135,6 +137,55 @@ class TestPackaging(unittest.TestCase):
         for n in self.names:
             self.assertNotIn("__pycache__", n, f"__pycache__ leaked into zip: {n}")
             self.assertFalse(n.endswith(".pyc"), f".pyc leaked into zip: {n}")
+
+
+class TestBundledGrim(unittest.TestCase):
+    """When build.py is given --bin-dir, the grim helper + its libs must land
+    under deckcast/assets/bin/ inside the zip — so the plugin needs no network
+    at first run (the Deck's TLS/proxy environment breaks the downloader).
+    """
+
+    def test_bin_dir_is_bundled_under_assets_bin(self):
+        import tempfile
+        import os
+        import build as b
+
+        # Make a fake grim dir: grim + lib/libwayland.so, mirroring the real
+        # asset layout produced by scripts/build_grim.sh (./grim, ./lib/...).
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "stage"
+            (stage / "lib").mkdir(parents=True)
+            grim = stage / "grim"
+            grim.write_text("#!/bin/sh\necho grim\n")
+            grim.chmod(0o755)
+            (stage / "lib" / "libwayland.so").write_text("fake")
+
+            out = Path(tmp) / "out"
+            zip_path = b.package_zip("0.0.0-test", out, bin_dir=stage)
+            zf = zipfile.ZipFile(zip_path)
+            names = zf.namelist()
+            info = zf.getinfo("deckcast/assets/bin/grim")
+            zf.close()          # release the handle before the tmpdir cleanup
+
+            self.assertIn("deckcast/assets/bin/grim", names)
+            self.assertIn("deckcast/assets/bin/lib/libwayland.so", names)
+            # The bundled grim must preserve its executable bit in the zip.
+            # (Windows stores it differently, so only assert on POSIX — the
+            # environment the Deck actually runs on.)
+            if os.name == "posix":
+                self.assertTrue(bool((info.external_attr >> 16) & 0o100))
+
+    def test_no_bin_dir_is_fine(self):
+        """Without --bin-dir the zip still builds (bundling is optional)."""
+        import tempfile
+        import build as b
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            zip_path = b.package_zip("0.0.0-test", out)
+            zf = zipfile.ZipFile(zip_path)
+            names = zf.namelist()
+            zf.close()
+            self.assertFalse(any(n.startswith("deckcast/assets/bin/") for n in names))
 
 
 if __name__ == "__main__":

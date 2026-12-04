@@ -51,6 +51,15 @@ _BIN_DIR = os.path.join(_DECKCAST_HOME, "bin")
 _LIB_DIR = os.path.join(_BIN_DIR, "lib")
 _LOCAL_GRIM = os.path.join(_BIN_DIR, "grim")
 
+# The grim helper bundled INSIDE the plugin zip (preferred — no network).
+# build.py places it under <plugin_root>/assets/bin/ when --bin-dir is given.
+# This file lives at <plugin_root>/backend/bin_fetch.py, so the plugin root
+# is one directory up from this file's own directory.
+_PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_BUNDLED_BIN_DIR = os.path.join(_PLUGIN_ROOT, "assets", "bin")
+_BUNDLED_GRIM = os.path.join(_BUNDLED_BIN_DIR, "grim")
+_BUNDLED_LIB_DIR = os.path.join(_BUNDLED_BIN_DIR, "lib")
+
 # The GitHub release asset that carries grim + its libs (see build_grim.sh).
 # We fetch the *latest* release by default so the plugin never pins a stale
 # binary; set DECKCAST_GRIM_REF to a tag/branch to pin.
@@ -130,6 +139,19 @@ def _system_grim() -> str | None:
     return None
 
 
+def _bundled_ok() -> str | None:
+    """The grim helper shipped inside the plugin zip (assets/bin/grim).
+
+    This is the PRIMARY source: it needs no network at all, which matters
+    because the Deck's TLS/proxy environment breaks the downloader (broken
+    CA bundle, then 406, then a non-JSON body).  Return the path if present
+    and executable.
+    """
+    if os.path.isfile(_BUNDLED_GRIM) and os.access(_BUNDLED_GRIM, os.X_OK):
+        return _BUNDLED_GRIM
+    return None
+
+
 def _local_ok() -> str | None:
     if os.path.isfile(_LOCAL_GRIM) and os.access(_LOCAL_GRIM, os.X_OK):
         return _LOCAL_GRIM
@@ -137,8 +159,17 @@ def _local_ok() -> str | None:
 
 
 def find_grim() -> str | None:
-    """Best available grim: system PATH first, then the downloaded copy."""
-    return _system_grim() or _local_ok()
+    """Best available grim, in order of preference:
+
+      1. bundled in the plugin zip (assets/bin/grim)   — no network
+      2. `grim` already on PATH (a system install)      — fine if present
+      3. the downloaded copy under ~/.local/share/deckcast/bin
+
+    1 is first because it is the most reliable on the Deck; a system grim is
+    equally good if one exists.  The download is only needed when neither is
+    present (older plugin zips that predate bundling).
+    """
+    return _bundled_ok() or _system_grim() or _local_ok()
 
 
 # ------------------------------------------------------------------ #
@@ -294,10 +325,22 @@ def grim_env(grim_path: str, use_bundled_libs: bool = False) -> dict:
     env.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
     env.setdefault("HOME", os.environ.get("HOME", "/home/deck"))
 
-    if (use_bundled_libs and _LIB_DIR and os.path.isdir(_LIB_DIR)
-            and os.path.exists(os.path.join(_LIB_DIR, "libwayland-client.so.0"))):
+    # Which lib/ dir to use: the one next to the grim we're running (bundled
+    # in assets/bin/ or downloaded to ~/.local/share/deckcast/bin/), rather
+    # than a single hard-coded dir.
+    def _libdir_for(g: str) -> str | None:
+        cand = os.path.join(os.path.dirname(os.path.abspath(g)), "lib")
+        if os.path.isdir(cand) and os.path.exists(os.path.join(cand, "libwayland-client.so.0")):
+            return cand
+        return None
+
+    libdir = _libdir_for(grim_path)
+    if not libdir and use_bundled_libs:
+        libdir = _LIB_DIR if (os.path.isdir(_LIB_DIR)
+                              and os.path.exists(os.path.join(_LIB_DIR, "libwayland-client.so.0"))) else None
+    if libdir:
         existing = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = _LIB_DIR + (os.pathsep + existing if existing else "")
+        env["LD_LIBRARY_PATH"] = libdir + (os.pathsep + existing if existing else "")
     return env
 
 

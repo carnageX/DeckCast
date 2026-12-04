@@ -63,8 +63,17 @@ def read_version() -> str:
     return "0.0.0"
 
 
-def package_zip(version: str, output_dir: Path) -> Path:
-    """Assemble the plugin into a zip archive."""
+def package_zip(version: str, output_dir: Path,
+                bin_dir: Path | None = None) -> Path:
+    """Assemble the plugin into a zip archive.
+
+    ``bin_dir`` is an *optional* directory (the extracted ``grim`` helper +
+    its bundled shared libraries).  When given and present, its files are
+    added under ``deckcast/assets/bin/`` so the plugin needs **no network**
+    at first run — the Deck's TLS/proxy environment is hostile to the
+    downloader (broken CA bundle, then 406, then a non-JSON body).  Bundling
+    the binary in the zip removes that entire failure class.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     zip_path = output_dir / f"deckcast-{version}.zip"
 
@@ -133,6 +142,18 @@ def package_zip(version: str, output_dir: Path) -> Path:
                     arcname = f"deckcast/{file.relative_to(PROJECT_ROOT)}"
                     zf.write(file, arcname=arcname)
 
+        # Add the bundled grim helper (optional; see bin_dir).  Placed under
+        # deckcast/assets/bin/ so bin_fetch.find_grim() finds it relative to
+        # the plugin directory, with zero network access.
+        if bin_dir is not None and bin_dir.is_dir():
+            kept = [f for f in sorted(bin_dir.rglob("*")) if f.is_file()]
+            if not kept:
+                LOG.warning("bin_dir %s is empty; no bundled grim shipped", bin_dir)
+            for file in kept:
+                arcname = f"deckcast/assets/bin/{file.relative_to(bin_dir)}"
+                zf.write(file, arcname=arcname)
+            LOG.info("Bundled %d grim helper file(s) under assets/bin/", len(kept))
+
     size = zip_path.stat().st_size
     LOG.info("Packaged: %s (%d bytes)", zip_path, size)
     return zip_path
@@ -143,6 +164,8 @@ def main() -> int:
     parser.add_argument("--skip-tests", action="store_true", help="Skip the Python test suite")
     parser.add_argument("--version", type=str, default=None, help="Override the version string")
     parser.add_argument("--output", type=Path, default=PROJECT_ROOT / "dist", help="Output directory for the zip")
+    parser.add_argument("--bin-dir", type=Path, default=None,
+                        help="Directory containing the grim helper + its libs to bundle under assets/bin/ (optional)")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)-7s %(message)s")
@@ -160,7 +183,7 @@ def main() -> int:
         LOG.info("Skipping tests (--skip-tests)")
 
     # 3. Package
-    zip_path = package_zip(version, args.output)
+    zip_path = package_zip(version, args.output, bin_dir=args.bin_dir)
     LOG.info("Done. Plugin is ready to install: %s", zip_path)
     return 0
 

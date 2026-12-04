@@ -158,15 +158,66 @@ jobs:
           npm run build
           echo "=== build done  $(date -u) ==="
 
+      # -------------------------------------------------------------------
+      # Fetch the grim helper (built by the build-grim job) and extract it so
+      # it can be BUNDLED inside the plugin zip (under assets/bin/).
+      #
+      # Bundling is the reliable path: the Deck's TLS/proxy environment breaks
+      # the first-run downloader (broken CA bundle, then 406, then a non-JSON
+      # body), so the binary ships in the zip instead of being downloaded.
+      # This is done BEFORE "Package plugin" so build.py can include it.
+      # If the artifact is unavailable (e.g. a PR where build-grim was skipped)
+      # we still build the plugin — the bundled dir is just absent and the
+      # first-run downloader (backend/bin_fetch.py) remains the fallback.
+      # -------------------------------------------------------------------
+      # Download the grim artifact (built by build-grim) using the standard
+      # cross-job action — the same one the "Download grim asset" step uses,
+      # so this is a proven path.  It lands as grim-linux-x86_64.tar.gz in CWD.
+      - name: Download grim artifact
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: grim-linux-x86_64
+          path: .
+
+      - name: Extract grim for bundling
+        id: grim
+        timeout-minutes: 2
+        run: |
+          echo "=== extract grim for bundling $(date -u) ==="
+          echo "grim-present=false" >> "$GITHUB_OUTPUT"
+          if [ -s grim-linux-x86_64.tar.gz ]; then
+            mkdir -p grim-extracted
+            tar -xzf grim-linux-x86_64.tar.gz -C grim-extracted
+            echo "  extracted:"
+            ls -lh grim-extracted
+            if [ -x grim-extracted/grim ]; then
+              echo "grim-present=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "  warn: grim tarball not present; plugin will rely on first-run download"
+          fi
+          echo "=== extract grim for bundling done $(date -u) ==="
+
       - name: Package plugin
         id: package
         timeout-minutes: 2
         run: |
           echo "=== package start $(date -u) ==="
-          python build.py --skip-tests
+          if [ "${{ steps.grim.outputs.grim-present }}" = "true" ]; then
+            echo "bundling grim into the plugin zip (assets/bin/)"
+            python build.py --skip-tests --bin-dir grim-extracted
+          else
+            echo "no bundled grim; plugin zip will rely on the first-run downloader"
+            python build.py --skip-tests
+          fi
           BASE=$(python -c "import json; print(json.load(open('package.json'))['version'])")
           echo "base_version=${BASE}" >> "$GITHUB_OUTPUT"
           echo "=== package done $(date -u) ==="
+          # Show that the grim binary is inside the zip (the "Show zip contents"
+          # step below prints the full listing; this is a quick sanity check).
+          ZIP="dist/deckcast-${BASE}.zip"
+          python -c "import zipfile,sys; names=zipfile.ZipFile('$ZIP').namelist(); print('grim in zip:', any(n.endswith('assets/bin/grim') for n in names))"
 
       # -------------------------------------------------------------------
       # Resolve the RELEASE tag.
@@ -223,24 +274,25 @@ jobs:
           python -c "import zipfile; zf=zipfile.ZipFile('${ZIP}'); [print(i.filename) for i in zf.infolist()]"
 
       # -------------------------------------------------------------------
-      # Pull the grim helper asset produced by the build-grim job.
-      #
-      # `actions/download-artifact` is the standard cross-job transfer:
-      # it downloads the artifact named `grim-linux-x86_64` into the
-      # workspace root as `grim-linux-x86_64.tar.gz`.  This replaces the
-      # earlier `gh run download` call, which in run #47256139856 resolved
-      # to the wrong artifact and silently dropped the grim file.
-      #
-      # We do this *before* "Create Release" (which is gated on a resolved
-      # tag) so a PR run still fetches it for the artifact upload; the
-      # Create Release step will hard-fail if the file is missing.
+      # The grim tarball was already downloaded to the workspace root by the
+      # "Download grim artifact" step (push events only — the only ones that
+      # create releases).  We no longer re-download it here.  This step is a
+      # presence *guard*: if the tarball is missing we hard-fail so we never
+      # ship a release without the grim asset (it is still uploaded as a
+      # release asset alongside the bundled-in-zip copy).
       # -------------------------------------------------------------------
-      - name: Download grim asset
+      - name: Verify grim asset present
         if: ${{ steps.tag.outputs.tag != '' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: grim-linux-x86_64
-          path: .
+        timeout-minutes: 1
+        run: |
+          if [ ! -s grim-linux-x86_64.tar.gz ]; then
+            echo "  artifact not found in CWD — dumping this run's artifact list for diagnosis:"
+            gh run view "${GITHUB_RUN_ID}" --json artifacts --jq \
+              '.artifacts[] | "\(.name) (\(.sizeInBytes) bytes)"' 2>/dev/null || true
+            echo "::error::grim asset (grim-linux-x86_64.tar.gz) is missing from the release; refusing to ship without it."
+            exit 1
+          fi
+          echo "  grim asset present: $(ls -lh grim-linux-x86_64.tar.gz)"
 
       # -------------------------------------------------------------------
       # Create the release (only when a tag was resolved AND tests passed).
