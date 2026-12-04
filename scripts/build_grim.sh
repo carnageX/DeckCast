@@ -55,13 +55,16 @@ git clone --depth 1 --branch "$GRIM_VERSION" \
 
 log "Configuring (meson, static build)"
 cd "$WORK_DIR/grim"
-# -Djpeg=true            -> also build JPEG output (we only use PNG, but it's free)
-# -Dman-pages=false      -> skip man pages (no scdoc needed)
-# -Dbuildtype=release    -> optimised
+# Both `jpeg` and `man-pages` are meson *feature* options (enabled/disabled/auto),
+# NOT booleans — passing true/false to them is a meson error.
+# -Djpeg=enabled      -> also build JPEG output (we use PNG, but it's free)
+# -Dman-pages=disabled-> skip man pages (no scdoc needed)
+# -Dbuildtype=release -> optimised
+# -Dwerror=false      -> don't fail on compiler warnings (newer gcc is stricter)
 meson setup build \
     -Dbuildtype=release \
-    -Djpeg=true \
-    -Dman-pages=false \
+    -Djpeg=enabled \
+    -Dman-pages=disabled \
     -Dwerror=false
 
 log "Compiling (ninja)"
