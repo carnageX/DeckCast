@@ -87,23 +87,28 @@ class WorkflowStructure(unittest.TestCase):
         # uploaded by build-grim, but `gh run download` in build-and-release
         # resolved to the wrong/empty artifact and the release shipped WITHOUT
         # the asset (silent `|| true`). The release job must now (a) pull the
-        # grim artifact in as an explicit job dependency and (b) fail hard if
-        # it ends up missing — never ship a plugin with nothing to download.
+        # grim artifact in via `actions/download-artifact` (the standard
+        # cross-job transfer) and (b) fail hard if it ends up missing —
+        # never ship a plugin with nothing to download.
+        #
+        # `needs` must stay a plain scalar (or list) so GitHub's workflow
+        # schema validator accepts the file.
         needs = self.data["jobs"]["build-and-release"]["needs"]
-        # `needs` may be a list or a mapping; the grim artifact must be declared
-        # as a required artifact of the build-grim job.
-        if isinstance(needs, list):
-            self.assertIn("build-grim", needs,
-                          "build-and-release must depend on build-grim")
-        self.assertIn("build-grim", needs,
+        needs_list = needs if isinstance(needs, list) else [needs]
+        self.assertIn("build-grim", needs_list,
                       "build-and-release must `needs` build-grim")
-        self.assertTrue(needs["build-grim"].get("artifacts"),
-                        "build-grim must be pulled in with artifacts: true "
-                        "(so the grim tarball is available without gh run download)")
 
-        rel = next(s for s in self.data["jobs"]["build-and-release"]["steps"]
-                   if s.get("name") == "Create Release")
-        # The Create Release step must fail (not warn) when the asset is absent.
+        steps = self.data["jobs"]["build-and-release"]["steps"]
+        # (a) The standard cross-job transfer must be present.
+        dl = next((s for s in steps if s.get("name") == "Download grim asset"), None)
+        self.assertIsNotNone(dl, "no 'Download grim asset' step in build-and-release")
+        self.assertIn("actions/download-artifact", dl.get("uses", ""),
+                      "Download grim asset must use actions/download-artifact")
+        self.assertEqual(dl["with"]["name"], "grim-linux-x86_64",
+                         "must download the artifact named 'grim-linux-x86_64'")
+
+        # (b) The Create Release step must fail (not warn) when the asset is absent.
+        rel = next(s for s in steps if s.get("name") == "Create Release")
         self.assertIn("grim-linux-x86_64.tar.gz", rel["run"],
                       "Create Release must reference the grim asset filename")
         self.assertIn("exit 1", rel["run"],

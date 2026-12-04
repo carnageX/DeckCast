@@ -91,14 +91,7 @@ jobs:
           if-no-files-found: warn
 
   build-and-release:
-    # `artifacts: true` pulls the build-grim job's `grim-linux-x86_64`
-    # artifact in as an explicit job dependency (downloaded automatically
-    # into the workspace). This is the recommended hand-off and avoids the
-    # race of `gh run download` (which in run #47256139856 resolved to the
-    # wrong/empty artifact and silently dropped the grim asset).
-    needs:
-      build-grim:
-        artifacts: true
+    needs: build-grim
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -230,6 +223,26 @@ jobs:
           python -c "import zipfile; zf=zipfile.ZipFile('${ZIP}'); [print(i.filename) for i in zf.infolist()]"
 
       # -------------------------------------------------------------------
+      # Pull the grim helper asset produced by the build-grim job.
+      #
+      # `actions/download-artifact` is the standard cross-job transfer:
+      # it downloads the artifact named `grim-linux-x86_64` into the
+      # workspace root as `grim-linux-x86_64.tar.gz`.  This replaces the
+      # earlier `gh run download` call, which in run #47256139856 resolved
+      # to the wrong artifact and silently dropped the grim file.
+      #
+      # We do this *before* "Create Release" (which is gated on a resolved
+      # tag) so a PR run still fetches it for the artifact upload; the
+      # Create Release step will hard-fail if the file is missing.
+      # -------------------------------------------------------------------
+      - name: Download grim asset
+        if: ${{ steps.tag.outputs.tag != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: grim-linux-x86_64
+          path: .
+
+      # -------------------------------------------------------------------
       # Create the release (only when a tag was resolved AND tests passed).
       # Rolled-up commit messages from git log (last release -> now).
       # -------------------------------------------------------------------
@@ -290,18 +303,14 @@ jobs:
           # Download the job artifact, then add it to the release.
           # ------------------------------------------------------------------
           echo "=== fetching grim asset (from build-grim job) ==="
-          # The grim tarball is pulled in automatically by `needs: artifacts: true`
-          # (above) and lands in the workspace root. Prefer it.
-          # Fallback: if it isn't where we expect, list this run's artifacts and
-          # download the grim one by name (robust to a path rename).
+          # The grim tarball was uploaded by build-grim as an artifact named
+          # `grim-linux-x86_64`.  The standard cross-job transfer is
+          # `actions/download-artifact` (see the step right above "Create
+          # Release").  Prefer it; if it's still missing (e.g. build-grim
+          # didn't run for this event type), list artifacts for diagnosis
+          # and HARD-FAIL so we never ship a release without the asset.
           if [ ! -s grim-linux-x86_64.tar.gz ]; then
-            echo "  auto-pull not found in CWD; trying `gh run download` by name…"
-            gh run download "${GITHUB_RUN_ID}" \
-              --name grim-linux-x86_64 \
-              --dir . 2>/dev/null || true
-          fi
-          if [ ! -s grim-linux-x86_64.tar.gz ]; then
-            echo "  still missing — dumping this run's artifact list for diagnosis:"
+            echo "  artifact not found in CWD — dumping this run's artifact list for diagnosis:"
             gh run view "${GITHUB_RUN_ID}" --json artifacts --jq \
               '.artifacts[] | "\(.name) (\(.sizeInBytes) bytes)"' 2>/dev/null || true
             echo "::error::grim asset (grim-linux-x86_64.tar.gz) is missing from the release; the plugin's first-run downloader would have nothing to fetch. Refusing to ship a release without it."
