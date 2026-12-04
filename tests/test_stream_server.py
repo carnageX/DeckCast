@@ -26,20 +26,23 @@ import backend.stream_server as ss
 
 class TestBuildPipeline(unittest.TestCase):
 
+    # _build_pipeline now requires a grim path (the capture source).
+    GRIM = "/usr/bin/grim"
+
     def test_pipeline_returns_list(self):
-        pipeline = ss._build_pipeline()
+        pipeline = ss._build_pipeline(self.GRIM)
         self.assertIsInstance(pipeline, list)
         self.assertGreater(len(pipeline), 0)
 
     def test_pipeline_first_element_is_command(self):
-        pipeline = ss._build_pipeline()
+        pipeline = ss._build_pipeline(self.GRIM)
         self.assertIsInstance(pipeline[0], str)
         self.assertIn(pipeline[0], ["ffmpeg", "sh", "bash"])
 
     def test_pipeline_linux_structure(self):
         if sys.platform != "linux":
             self.skipTest("Linux only")
-        pipeline = ss._build_pipeline()
+        pipeline = ss._build_pipeline(self.GRIM)
         self.assertEqual(pipeline[0], "sh")
         self.assertEqual(pipeline[1], "-c")
         self.assertIn("ffmpeg", pipeline[2])
@@ -47,10 +50,18 @@ class TestBuildPipeline(unittest.TestCase):
     def test_pipeline_non_linux_structure(self):
         if sys.platform == "linux":
             self.skipTest("Not Linux")
-        pipeline = ss._build_pipeline()
+        pipeline = ss._build_pipeline(self.GRIM)
         self.assertEqual(pipeline[0], "ffmpeg")
         self.assertIn("lavfi", pipeline)
         self.assertIn("testsrc", " ".join(pipeline))
+
+    def test_pipeline_without_grim_path_is_rejected(self):
+        # On Linux, a missing/empty grim path must not produce a runnable pipeline.
+        if sys.platform != "linux":
+            self.skipTest("Linux only")
+        pipeline = ss._build_pipeline(None)
+        joined = " ".join(pipeline)
+        self.assertIn("grim not available", joined)
 
 
 # ---------------------------------------------------------------------------
