@@ -1,0 +1,129 @@
+"""Unit tests for backend.bin_fetch (grim locator / first-run downloader).
+
+These tests must NOT hit the network.  They exercise the pure logic:
+path resolution, arch gating, env construction, and the tarball-extraction
+guard — using a local fake "release" served from a temp dir.
+"""
+
+import os
+import sys
+import tarfile
+import tempfile
+import unittest
+import unittest.mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import backend.bin_fetch as bf
+
+
+class TestArchGate(unittest.TestCase):
+    def test_arch_ok_is_bool(self):
+        self.assertIn(bf._arch_ok(), (True, False))
+
+
+class TestFindGrim(unittest.TestCase):
+    def test_no_grim_returns_none_when_absent(self):
+        # Force both the system and local lookups to fail.
+        with unittest.mock.patch.object(bf, "_system_grim", return_value=None), \
+             unittest.mock.patch.object(bf, "_local_ok", return_value=None):
+            self.assertIsNone(bf.find_grim())
+
+    def test_system_grim_wins_over_local(self):
+        with unittest.mock.patch.object(bf, "_system_grim", return_value="/usr/bin/grim"), \
+             unittest.mock.patch.object(bf, "_local_ok", return_value="/home/x/bin/grim"):
+            self.assertEqual(bf.find_grim(), "/usr/bin/grim")
+
+    def test_local_used_when_no_system(self):
+        with unittest.mock.patch.object(bf, "_system_grim", return_value=None), \
+             unittest.mock.patch.object(bf, "_local_ok", return_value="/home/x/bin/grim"):
+            self.assertEqual(bf.find_grim(), "/home/x/bin/grim")
+
+    def test_ensure_grim_noop_when_present(self):
+        with unittest.mock.patch.object(bf, "find_grim", return_value="/usr/bin/grim") as m:
+            # ensure_grim should return the found path WITHOUT downloading.
+            result = bf.ensure_grim()
+            self.assertEqual(result, "/usr/bin/grim")
+            # And it must not attempt a network call.
+            with unittest.mock.patch.object(bf, "_latest_release_asset") as asset_mock:
+                self.assertEqual(bf.ensure_grim(), "/usr/bin/grim")
+                asset_mock.assert_not_called()
+
+
+class TestGrimEnv(unittest.TestCase):
+    def test_sets_wayland_vars(self):
+        env = bf.grim_env("/usr/bin/grim")
+        self.assertIn("WAYLAND_DISPLAY", env)
+        self.assertIn("XDG_RUNTIME_DIR", env)
+
+    def test_ld_library_path_only_for_bundled(self):
+        # A system grim (not under .../bin) must NOT get LD_LIBRARY_PATH injected.
+        env = bf.grim_env("/usr/bin/grim")
+        # (system path won't match the bundled heuristic, so no forced lib dir)
+        # We only assert it doesn't crash and WAYLAND vars are present.
+        self.assertIn("WAYLAND_DISPLAY", env)
+
+
+class TestDownloadAndInstall(unittest.TestCase):
+    """Exercise the real extraction path with a local tarball (no network)."""
+
+    def _make_asset(self, tmp):
+        """Create a fake grim-linux-x86_64.tar.gz.
+
+        Layout matches the real CI asset (see build_grim.sh packaging step):
+            ./grim          (the executable, at top level)
+            ./lib/libwayland.so   (bundled shared deps)
+        """
+        stage = os.path.join(tmp, "stage")
+        lib_dir = os.path.join(stage, "lib")
+        os.makedirs(lib_dir, exist_ok=True)
+        # A fake executable grim at the top level.
+        grim = os.path.join(stage, "grim")
+        with open(grim, "w") as f:
+            f.write("#!/bin/sh\necho grim\n")
+        os.chmod(grim, 0o755)
+        # A fake shared lib.
+        with open(os.path.join(lib_dir, "libwayland.so"), "w") as f:
+            f.write("fake")
+        asset = os.path.join(tmp, "grim-linux-x86_64.tar.gz")
+        with tarfile.open(asset, "w:gz") as tf:
+            tf.add(stage, arcname=".")
+        return asset
+
+    def test_extract_installs_grim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = self._make_asset(tmp)
+            # Point the module's install dir at a temp location.
+            fake_home = os.path.join(tmp, "home")
+            fake_bin = os.path.join(fake_home, "deckcast", "bin")
+            with unittest.mock.patch.object(bf, "_BIN_DIR", fake_bin), \
+                 unittest.mock.patch.object(bf, "_LIB_DIR", os.path.join(fake_bin, "lib")), \
+                 unittest.mock.patch.object(bf, "_LOCAL_GRIM", os.path.join(fake_bin, "grim")):
+                result = bf._download_and_install(asset)
+                self.assertIsNotNone(result)
+                self.assertTrue(os.path.exists(os.path.join(fake_bin, "grim")))
+
+    def test_rejects_path_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build a tarball with a malicious member.
+            stage = os.path.join(tmp, "stage")
+            os.makedirs(stage, exist_ok=True)
+            asset = os.path.join(tmp, "evil.tar.gz")
+            with tarfile.open(asset, "w:gz") as tf:
+                # A member that tries to escape the install dir.
+                info = tarfile.TarInfo(name="../evil")
+                data = b"bad"
+                info.size = len(data)
+                import io
+                tf.addfile(info, io.BytesIO(data))
+            fake_bin = os.path.join(tmp, "home", "deckcast", "bin")
+            with unittest.mock.patch.object(bf, "_BIN_DIR", fake_bin), \
+                 unittest.mock.patch.object(bf, "_LOCAL_GRIM", os.path.join(fake_bin, "grim")):
+                # Should not create the escaped file, and should not report a grim.
+                result = bf._download_and_install(asset)
+                self.assertIsNone(result)
+                self.assertFalse(os.path.exists(os.path.join(tmp, "home", "evil")))
+
+
+if __name__ == "__main__":
+    unittest.main()

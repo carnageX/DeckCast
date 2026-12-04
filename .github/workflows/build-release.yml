@@ -24,7 +24,54 @@ permissions:
   contents: write
 
 jobs:
+  # ---------------------------------------------------------------------
+  # Build the `grim` screen-capture helper (self-contained Linux binary +
+  # its shared-library deps) and attach it to the same release as the
+  # plugin zip.  The plugin downloads this on first run (see
+  # backend/bin_fetch.py) — so users never need devmode or pacman.
+  #
+  # This job is independent of the plugin build; it produces
+  #   dist-grim/  ->  grim-linux-x86_64.tar.gz
+  # which the release job uploads as an additional asset.
+  # ---------------------------------------------------------------------
+  build-grim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Build grim (static-friendly, bundled libs)
+        timeout-minutes: 12
+        run: |
+          echo "=== build-grim start $(date -u) ==="
+          bash scripts/build_grim.sh
+          echo "=== build-grim done  $(date -u) ==="
+
+      - name: Package grim as a release asset
+        run: |
+          echo "=== packaging grim asset ==="
+          # Tar the bin/ + lib/ tree into the canonical asset name.
+          tar -czf grim-linux-x86_64.tar.gz -C dist-grim .
+          ls -lh grim-linux-x86_64.tar.gz
+          # Verify the tarball contains an executable grim.
+          tar -tzf grim-linux-x86_64.tar.gz | grep -E '(^|/)grim$' || {
+            echo "ERROR: grim binary not in the asset"; exit 1; }
+
+      - name: Upload grim artifact
+        if: always()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: grim-linux-x86_64
+          path: grim-linux-x86_64.tar.gz
+          if-no-files-found: error
+
   build-and-release:
+    needs: build-grim
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -210,23 +257,45 @@ jobs:
             fi
           } > release_notes.md
 
+          # ------------------------------------------------------------------
+          # Attach the grim helper asset (built by the build-grim job) so the
+          # plugin's first-run downloader (backend/bin_fetch.py) can fetch it.
+          # Download the job artifact, then add it to the release.
+          # ------------------------------------------------------------------
+          echo "=== fetching grim asset (from build-grim job) ==="
+          # Pull the grim tarball that the build-grim job produced as an
+          # artifact, from this run.
+          gh run download "${GITHUB_RUN_ID}" \
+            --name grim-linux-x86_64 \
+            --dir . 2>/dev/null || true
+          GRIM_ASSET=""
+          if [ -s grim-linux-x86_64.tar.gz ]; then
+            GRIM_ASSET="grim-linux-x86_64.tar.gz"
+            echo "  grim asset present: $(ls -lh grim-linux-x86_64.tar.gz)"
+          else
+            echo "::warning::grim asset not found; the plugin's first-run downloader will have nothing to fetch."
+          fi
+
           # Create (or replace, if the tag already exists from a re-run).
           if gh release view "${TAG}" > /dev/null 2>&1; then
             echo "tag ${TAG} exists — deleting before re-creating"
             gh release delete "${TAG}" --yes 2>/dev/null || true
           fi
 
+          ASSETS=("${ZIP}")
+          if [ -n "$GRIM_ASSET" ]; then ASSETS+=("$GRIM_ASSET"); fi
+
           if [ "$IS_PRERELEASE" = "true" ]; then
             gh release create "${TAG}" \
               --title "DeckCast ${TAG} (pre-release)" \
               --prerelease \
               --notes-file release_notes.md \
-              "${ZIP}"
+              "${ASSETS[@]}"
           else
             gh release create "${TAG}" \
               --title "DeckCast ${TAG}" \
               --notes-file release_notes.md \
-              "${ZIP}"
+              "${ASSETS[@]}"
           fi
 
           echo "Release ${TAG} created."

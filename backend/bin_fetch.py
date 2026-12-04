@@ -1,0 +1,240 @@
+"""
+DeckCast — locate or fetch a working `grim` binary for screen capture.
+
+Why this module exists
+----------------------
+On the Steam Deck (KDE Plasma on Wayland) the only fast, low-level screen
+capture path is the Wayland `wlr-screencopy` protocol, which `grim` speaks.
+`grim` is a tiny program but it is *not* preinstalled on a stock Deck, and
+SteamOS is read-only (no `pacman` without devmode, which we avoid).
+
+So the plugin ships `grim` as a **release asset** (built by CI — see
+`scripts/build_grim.sh`) and, on first run, downloads it to a per-user
+writable location:
+
+    ~/.local/share/deckcast/bin/grim
+    ~/.local/share/deckcast/bin/lib/...   (its shared-library deps)
+
+This module does three things:
+
+  * find_grim()      -> return a usable grim path, or None
+      1. `grim` already on PATH                      (system install wins)
+      2. the downloaded copy under ~/.local/share/deckcast/bin
+  * ensure_grim()    -> find_grim(), downloading the release asset if absent
+  * grim_env()       -> the env dict to run grim with (LD_LIBRARY_PATH for
+                        the bundled libs, plus the Wayland session vars)
+
+No third-party dependencies: uses the standard library only (urllib,
+subprocess, os, json).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import platform
+import shutil
+import subprocess
+import tempfile
+import urllib.request
+
+log = logging.getLogger(__name__)
+
+# Where a downloaded grim lives (per-user, writable even on SteamOS).
+_DECKCAST_HOME = os.path.join(
+    os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")),
+    "deckcast",
+)
+_BIN_DIR = os.path.join(_DECKCAST_HOME, "bin")
+_LIB_DIR = os.path.join(_BIN_DIR, "lib")
+_LOCAL_GRIM = os.path.join(_BIN_DIR, "grim")
+
+# The GitHub release asset that carries grim + its libs (see build_grim.sh).
+# We fetch the *latest* release by default so the plugin never pins a stale
+# binary; set DECKCAST_GRIM_REF to a tag/branch to pin.
+_REPO = "https://github.com/carnageX/DeckCast"
+_ASSET_NAME = "grim-linux-x86_64.tar.gz"
+
+
+def _arch_ok() -> bool:
+    """We only ship an x86_64 build today."""
+    return platform.machine() in ("x86_64", "amd64")
+
+
+def _system_grim() -> str | None:
+    """Return the PATH grim if it actually runs, else None."""
+    path = shutil.which("grim")
+    if not path:
+        return None
+    try:
+        # Cheap check that it's really grim (some systems ship a different tool).
+        out = subprocess.run(
+            [path, "--version"], capture_output=True, text=True, timeout=5
+        )
+        if out.returncode == 0 and "grim" in (out.stdout + out.stderr).lower():
+            return path
+    except Exception:
+        pass
+    return None
+
+
+def _local_ok() -> str | None:
+    if os.path.isfile(_LOCAL_GRIM) and os.access(_LOCAL_GRIM, os.X_OK):
+        return _LOCAL_GRIM
+    return None
+
+
+def find_grim() -> str | None:
+    """Best available grim: system PATH first, then the downloaded copy."""
+    return _system_grim() or _local_ok()
+
+
+# ------------------------------------------------------------------ #
+#  first-run download
+# ------------------------------------------------------------------ #
+
+def _latest_release_asset(ref: str | None = None) -> str | None:
+    """Return the download URL for the grim asset from a DeckCast release.
+
+    If `ref` is given (tag or branch), use it directly; otherwise query the
+    latest release via the GitHub API.
+    """
+    tag = ref or None
+    if tag is None:
+        try:
+            req = urllib.request.Request(
+                f"{_REPO}/releases/latest",
+                headers={"Accept": "application/vnd.github+json",
+                         "User-Agent": "deckcast"},
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode())
+            tag = data.get("tag_name")
+        except Exception as e:
+            log.warning("ensure_grim: could not query latest release: %s", e)
+            return None
+    if not tag:
+        return None
+
+    # The asset is attached to the release; build the canonical URL.
+    url = (f"{_REPO}/releases/download/{tag}/{_ASSET_NAME}")
+    return url
+
+
+def _download_and_install(url: str) -> str | None:
+    """Download (or copy, for a local path) the grim asset tarball and extract it."""
+    try:
+        os.makedirs(_BIN_DIR, exist_ok=True)
+        tmp = tempfile.NamedTemporaryFile(
+            prefix="deckcast_grim_", suffix=".tar.gz", delete=False
+        )
+        tmp.close()
+
+        # Support both a real URL (production) and a local file path (tests).
+        if url.startswith(("http://", "https://")):
+            log.info("ensure_grim: downloading %s -> %s", url, tmp.name)
+            urllib.request.urlretrieve(url, tmp.name)
+        else:
+            # Local file (test path): just copy it.
+            import shutil
+            shutil.copyfile(url, tmp.name)
+            log.info("ensure_grim: copied local asset %s -> %s", url, tmp.name)
+
+        import tarfile
+        with tarfile.open(tmp.name, "r:gz") as tf:
+            # Extract into _BIN_DIR but guard against path traversal.
+            safe_members = []
+            for member in tf.getmembers():
+                target = os.path.realpath(os.path.join(_BIN_DIR, member.name))
+                if not target.startswith(os.path.realpath(_BIN_DIR)):
+                    log.warning("ensure_grim: skipping unsafe path %s", member.name)
+                    continue
+                safe_members.append(member)
+            tf.extractall(_BIN_DIR, members=safe_members)
+        os.unlink(tmp.name)
+    except Exception as e:
+        log.warning("ensure_grim: download/extract failed: %s", e)
+        return None
+
+    grim = _local_ok()
+    if grim:
+        try:
+            os.chmod(grim, 0o755)
+        except OSError:
+            pass
+        log.info("ensure_grim: installed grim at %s", grim)
+    return grim
+
+
+def ensure_grim(ref: str | None = None, timeout: int = 60) -> str | None:
+    """Return a usable grim path, downloading it on first run if needed.
+
+    Safe to call repeatedly: it no-ops when a working grim is already present.
+    Returns None if no grim could be obtained (caller should surface an error).
+    """
+    existing = find_grim()
+    if existing:
+        return existing
+
+    if not _arch_ok():
+        log.warning("ensure_grim: no prebuilt grim for arch=%s", platform.machine())
+        return None
+
+    url = _latest_release_asset(ref)
+    if not url:
+        log.warning("ensure_grim: no grim asset URL available (ref=%s)", ref)
+        return None
+
+    return _download_and_install(url)
+
+
+def grim_env(grim_path: str) -> dict:
+    """Environment to run `grim` with on the Deck.
+
+    Adds LD_LIBRARY_PATH for the bundled libs (only when using the downloaded
+    copy) and the Wayland session vars grim needs to reach KWin.
+    """
+    env = dict(os.environ)
+    # Wayland session (the Deck's KWin).
+    env.setdefault("WAYLAND_DISPLAY", os.environ.get("WAYLAND_DISPLAY", "wayland-0"))
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
+    env.setdefault("HOME", os.environ.get("HOME", "/home/deck"))
+
+    # If we're using the bundled copy, point LD_LIBRARY_PATH at its lib dir so
+    # the shared deps resolve to the versions we shipped (not the system's).
+    if _LIB_DIR and os.path.isdir(_LIB_DIR) and _LOCAL_GRIM in grim_path:
+        existing = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = _LIB_DIR + (os.pathsep + existing if existing else "")
+    return env
+
+
+def capture_png(grim_path: str, out_path: str, timeout: float = 8.0) -> bool:
+    """Take one full-screen PNG using grim. Returns True on success."""
+    env = grim_env(grim_path)
+    try:
+        proc = subprocess.run(
+            [grim_path, out_path],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        log.warning("capture_png: grim not found at %s", grim_path)
+        return False
+    except subprocess.TimeoutExpired:
+        log.warning("capture_png: grim timed out after %ss", timeout)
+        return False
+    except Exception as e:
+        log.warning("capture_png: grim failed: %s", e)
+        return False
+
+    if proc.returncode != 0 or not os.path.exists(out_path):
+        log.warning(
+            "capture_png: grim rc=%s stderr=%s",
+            proc.returncode,
+            proc.stderr.decode(errors="replace")[:300],
+        )
+        return False
+    return True

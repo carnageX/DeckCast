@@ -38,7 +38,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_PORT = 8069
 
-from . import portal_capture  # noqa: E402  (local import, keeps deps explicit)
+from . import bin_fetch  # noqa: E402  (grim locator / first-run downloader)
 
 
 def get_local_ip() -> str:
@@ -61,18 +61,23 @@ def get_local_ip() -> str:
 #  capture pipeline
 # ------------------------------------------------------------------ #
 
-def _build_pipeline() -> list:
+def _build_pipeline(grim_path: str | None = None) -> list:
     """
     Build the shell pipeline that produces fragmented-mp4 on stdout.
 
     On a Steam Deck this is:
-      1. pulse -> wav (deck user, XDG_RUNTIME_DIR set)
-      2. kmsgrab -> vaapi h264, mux with the audio above (root, /dev/dri)
-      3. remux to fragmented mp4
+      1. grim captures frames at ~20fps → PNG sequence (Wayland wlr-screencopy)
+      2. ffmpeg reads the PNG sequence (image2 demuxer) + PulseAudio
+      3. Encode H.264 (VA-API) + AAC → MPEG-TS → fragmented MP4
 
     On anything else we fall back to a *demo* pipeline that produces a
     synthetic 720p H.264 test pattern so the plugin is still end-to-end
     testable off the Deck.
+
+    `grim_path` is the resolved path to a `grim` binary.  It is *injected* by
+    the caller (which owns the resolve/download decision) so this function
+    stays pure and unit-testable.  If None on Linux, we emit a pipeline that
+    fails fast with a clear message rather than hanging.
     """
     if sys.platform != "linux":
         return [
@@ -87,54 +92,61 @@ def _build_pipeline() -> list:
 
     # Linux / Steam Deck: real pipeline.
     #
-    # SteamOS 3 uses KWin (Wayland/Plasma).  The reliable capture method is
-    # `spectacle` (KDE's screenshot tool) which CAN capture the Wayland
-    # compositor output.  It must run as the deck user with the right
-    # environment (XDG_RUNTIME_DIR, WAYLAND_DISPLAY).
-    #
-    # Pipeline:
-    #   1. spectacle captures frames at ~20fps → PNG files in a temp dir
-    #   2. ffmpeg reads the PNG sequence (image2 demuxer) + PulseAudio
-    #   3. Encode H.264 (VA-API) + AAC → MPEG-TS → fragmented MP4
-    #
-    # We return a list of (args, env) tuples; start_capture() will launch
-    # them.  But the simplest approach: build a single shell script that
-    # uses `setpriv` or direct exec with the right UID/GID.
-    #
-    # Since the plugin runs as root (Decky loader), we can use
-    # `setpriv --reuid=deck --regid=deck --init-groups` to drop
-    # privileges for spectacle and ffmpeg.
+    # SteamOS 3 uses KWin (Wayland/Plasma).  The fast, low-level capture path
+    # is `grim`, which speaks the Wayland `wlr-screencopy` protocol directly to
+    # KWin (no portal round-trip, no KDE UI process to spawn).  We run `grim`
+    # in a tight loop to produce a PNG sequence, then feed it to ffmpeg's
+    # image2 demuxer alongside the PipeWire/Pulse audio, and encode to
+    # fragmented H.264 MP4 for the Chromecast.
+    if not grim_path:
+        log.error(
+            "No `grim` path supplied to _build_pipeline; "
+            "the /live stream cannot capture the screen."
+        )
+        return ["sh", "-c", "echo 'grim not available' >&2; exit 1"]
+
+    # Embed the resolved grim path (single-quoted; it's a trusted absolute path
+    # we produced, but guard anyway).
+    grim_safe = grim_path.replace("'", "'\\''")
+    # Bundled libs live alongside grim (…/bin/grim  →  …/bin/lib), per the
+    # asset layout produced by scripts/build_grim.sh.  Only apply LD_LIBRARY_
+    # PATH when we actually have a bundled lib/ dir (i.e. the downloaded copy,
+    # not a system grim).
+    lib_dir = os.path.join(os.path.dirname(grim_path), "lib")
+    if not (os.path.isdir(lib_dir) and os.path.exists(os.path.join(lib_dir, "libwayland-client.so"))):
+        lib_dir = ""
+    ld_prefix = (
+        f"export LD_LIBRARY_PATH='{lib_dir}'${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}; "
+        if lib_dir else ""
+    )
+
     pipeline_script = r"""
 set -e
 FRAME_DIR="/tmp/deckcast_frames"
 mkdir -p "$FRAME_DIR"
 rm -f "$FRAME_DIR"/*.png
 
-# Get deck user ID
-DECK_UID=$(id -u deck)
-DECK_GID=$(id -g deck)
+""" + ld_prefix + r"""
 
-# Video: capture frames using spectacle at ~20fps (background)
+# Video: capture frames using grim at ~20fps (background loop)
 (
   i=0
   while true; do
     FILE=$(printf "%s/frame_%05d.png" "$FRAME_DIR" $i)
-    setpriv --reuid=$DECK_UID --regid=$DECK_GID --init-groups \
-      env XDG_RUNTIME_DIR=/run/user/1000 \
-          WAYLAND_DISPLAY=wayland-0 \
-          HOME=/home/deck \
-      spectacle -b -n -o "$FILE" 2>/dev/null || true
+    env XDG_RUNTIME_DIR=/run/user/1000 \
+        WAYLAND_DISPLAY=wayland-0 \
+        HOME=/home/deck \
+      __GRIM__ "$FILE" 2>/dev/null || true
     i=$((i+1))
     sleep 0.05
   done
 ) &
 CAP_PID=$!
 
-# Audio + Video → H.264 + AAC → MPEG-TS → MP4
-setpriv --reuid=$DECK_UID --regid=$DECK_GID --init-groups \
-  env XDG_RUNTIME_DIR=/run/user/1000 \
-      WAYLAND_DISPLAY=wayland-0 \
-      HOME=/home/deck \
+# Audio + Video → H.264 (VA-API) + AAC → MPEG-TS → fragmented MP4
+env XDG_RUNTIME_DIR=/run/user/1000 \
+    WAYLAND_DISPLAY=wayland-0 \
+    HOME=/home/deck \
   ffmpeg -loglevel warning \
     -framerate 20 -i "$FRAME_DIR/frame_%05d.png" \
     -f pulse -ac 2 -i 0 \
@@ -151,7 +163,7 @@ setpriv --reuid=$DECK_UID --regid=$DECK_GID --init-groups \
 # Cleanup
 kill $CAP_PID 2>/dev/null || true
 rm -rf "$FRAME_DIR"
-"""
+""".replace("__GRIM__", f"'{grim_safe}'")
     return ["sh", "-c", pipeline_script]
 
 
@@ -162,8 +174,11 @@ def start_capture() -> Optional[subprocess.Popen]:
         log.error("ffmpeg not found on PATH; install it (e.g. `sudo apt install ffmpeg`)")
         return None
 
-    pipeline = _build_pipeline()
-    log.info("Starting capture: %s", " ".join(pipeline))
+    # Resolve (and, on first run, download) a working grim.  This is the one
+    # place the network is touched; it's a no-op once a grim is present.
+    grim_path = bin_fetch.ensure_grim()
+    pipeline = _build_pipeline(grim_path)
+    log.info("Starting capture (grim=%s): %s", grim_path, " ".join(pipeline[:3]))
     try:
         return subprocess.Popen(
             pipeline,
@@ -235,22 +250,43 @@ class _StreamHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/debug/frame":
-            # One-shot capture via spectacle (the Deck's only reliable path).
-            # portal_capture.grab_frame_png() runs spectacle as the deck user
-            # with the correct session env and returns the PNG bytes.
-            png = portal_capture.grab_frame_png(timeout=20)
+            # One-shot capture via grim (the Deck's fast Wayland capture path).
+            # bin_fetch resolves a working grim (system or downloaded) and
+            # capture_png() runs it with the right Wayland session env.
+            import tempfile
+            grim_path = bin_fetch.ensure_grim()
+            if not grim_path:
+                self._send_json(500, {
+                    "error": "grim not available",
+                    "hint": "no system grim and the first-run download failed",
+                })
+                return
+
+            fd, out_path = tempfile.mkstemp(prefix="deckcast_frame_", suffix=".png")
+            os.close(fd)
+            ok = bin_fetch.capture_png(grim_path, out_path, timeout=20)
+            png = None
+            if ok:
+                try:
+                    with open(out_path, "rb") as f:
+                        png = f.read()
+                except OSError:
+                    png = None
+            with contextlib.suppress(OSError):
+                os.unlink(out_path)
+
             if png:
-                log.info("Debug frame: captured %d bytes", len(png))
+                log.info("Debug frame: captured %d bytes via grim", len(png))
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Content-Length", str(len(png)))
                 self.end_headers()
                 self.wfile.write(png)
             else:
-                log.warning("Debug frame: capture failed")
+                log.warning("Debug frame: grim capture failed")
                 self._send_json(500, {
                     "error": "screen capture failed",
-                    "hint": "spectacle could not produce a frame",
+                    "hint": "grim could not produce a frame (is a Wayland session running?)",
                 })
             return
 
