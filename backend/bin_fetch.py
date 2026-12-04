@@ -161,16 +161,28 @@ def _latest_release_asset(ref: str | None = None) -> str | None:
     tag = ref or None
     if tag is None:
         try:
-            # No restrictive Accept header: on the Deck the combination of
-            # `application/vnd.github+json` with the unverified-TLS context
-            # made GitHub answer "406 Not Acceptable".  The bare JSON API is
-            # the same shape (we only read tag_name/assets), so omitting the
-            # custom Accept is both simpler and portable.  User-Agent is
+            # Send the GitHub API Accept header so the response is JSON
+            # (verified: HTTP 200 + JSON both with and without it from a
+            # normal client, so keep it for portability).  User-Agent is
             # required by GitHub.
             with _urlopen(f"{_REPO}/releases",
-                          headers={"User-Agent": "deckcast"},
+                          headers={"User-Agent": "deckcast",
+                                  "Accept": "application/vnd.github+json"},
                           timeout=20) as resp:
-                releases = json.loads(resp.read().decode())
+                raw = resp.read()
+                try:
+                    releases = json.loads(raw.decode())
+                except json.JSONDecodeError as je:
+                    # The response was not JSON (HTML error page, a proxy
+                    # intercept, or a short error body).  Log exactly what we
+                    # got so the cause is visible in the plugin log instead
+                    # of guessing.
+                    snippet = raw[:300].decode("utf-8", "replace")
+                    log.warning(
+                        "ensure_grim: release response was not JSON "
+                        "(%s); body starts with: %r", je, snippet,
+                    )
+                    raise
             # `releases` is a list, newest first, and includes prereleases.
             # Prefer the newest release that has the grim asset; if none do,
             # fall back to the newest release overall.
