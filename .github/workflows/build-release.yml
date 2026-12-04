@@ -91,7 +91,14 @@ jobs:
           if-no-files-found: warn
 
   build-and-release:
-    needs: build-grim
+    # `artifacts: true` pulls the build-grim job's `grim-linux-x86_64`
+    # artifact in as an explicit job dependency (downloaded automatically
+    # into the workspace). This is the recommended hand-off and avoids the
+    # race of `gh run download` (which in run #47256139856 resolved to the
+    # wrong/empty artifact and silently dropped the grim asset).
+    needs:
+      build-grim:
+        artifacts: true
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -283,18 +290,25 @@ jobs:
           # Download the job artifact, then add it to the release.
           # ------------------------------------------------------------------
           echo "=== fetching grim asset (from build-grim job) ==="
-          # Pull the grim tarball that the build-grim job produced as an
-          # artifact, from this run.
-          gh run download "${GITHUB_RUN_ID}" \
-            --name grim-linux-x86_64 \
-            --dir . 2>/dev/null || true
-          GRIM_ASSET=""
-          if [ -s grim-linux-x86_64.tar.gz ]; then
-            GRIM_ASSET="grim-linux-x86_64.tar.gz"
-            echo "  grim asset present: $(ls -lh grim-linux-x86_64.tar.gz)"
-          else
-            echo "::warning::grim asset not found; the plugin's first-run downloader will have nothing to fetch."
+          # The grim tarball is pulled in automatically by `needs: artifacts: true`
+          # (above) and lands in the workspace root. Prefer it.
+          # Fallback: if it isn't where we expect, list this run's artifacts and
+          # download the grim one by name (robust to a path rename).
+          if [ ! -s grim-linux-x86_64.tar.gz ]; then
+            echo "  auto-pull not found in CWD; trying `gh run download` by name…"
+            gh run download "${GITHUB_RUN_ID}" \
+              --name grim-linux-x86_64 \
+              --dir . 2>/dev/null || true
           fi
+          if [ ! -s grim-linux-x86_64.tar.gz ]; then
+            echo "  still missing — dumping this run's artifact list for diagnosis:"
+            gh run view "${GITHUB_RUN_ID}" --json artifacts --jq \
+              '.artifacts[] | "\(.name) (\(.sizeInBytes) bytes)"' 2>/dev/null || true
+            echo "::error::grim asset (grim-linux-x86_64.tar.gz) is missing from the release; the plugin's first-run downloader would have nothing to fetch. Refusing to ship a release without it."
+            exit 1
+          fi
+          GRIM_ASSET="grim-linux-x86_64.tar.gz"
+          echo "  grim asset present: $(ls -lh grim-linux-x86_64.tar.gz)"
 
           # Create (or replace, if the tag already exists from a re-run).
           if gh release view "${TAG}" > /dev/null 2>&1; then

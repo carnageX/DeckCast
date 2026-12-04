@@ -82,6 +82,33 @@ class WorkflowStructure(unittest.TestCase):
         rel = next(s for s in steps if s.get("name") == "Create Release")
         self.assertIn("gh release create", rel["run"])
 
+    def test_release_gates_on_the_grim_asset(self):
+        # Regression guard (run #47256139856): the grim helper was built and
+        # uploaded by build-grim, but `gh run download` in build-and-release
+        # resolved to the wrong/empty artifact and the release shipped WITHOUT
+        # the asset (silent `|| true`). The release job must now (a) pull the
+        # grim artifact in as an explicit job dependency and (b) fail hard if
+        # it ends up missing — never ship a plugin with nothing to download.
+        needs = self.data["jobs"]["build-and-release"]["needs"]
+        # `needs` may be a list or a mapping; the grim artifact must be declared
+        # as a required artifact of the build-grim job.
+        if isinstance(needs, list):
+            self.assertIn("build-grim", needs,
+                          "build-and-release must depend on build-grim")
+        self.assertIn("build-grim", needs,
+                      "build-and-release must `needs` build-grim")
+        self.assertTrue(needs["build-grim"].get("artifacts"),
+                        "build-grim must be pulled in with artifacts: true "
+                        "(so the grim tarball is available without gh run download)")
+
+        rel = next(s for s in self.data["jobs"]["build-and-release"]["steps"]
+                   if s.get("name") == "Create Release")
+        # The Create Release step must fail (not warn) when the asset is absent.
+        self.assertIn("grim-linux-x86_64.tar.gz", rel["run"],
+                      "Create Release must reference the grim asset filename")
+        self.assertIn("exit 1", rel["run"],
+                      "Create Release must hard-fail if the grim asset is missing")
+
     def test_asset_named_after_release_tag(self):
         # The shipped asset must be named after the RELEASE TAG so a prerelease
         # reads deckcast-0.1.0-pre.1.zip and the stable reads
