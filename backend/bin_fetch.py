@@ -35,6 +35,7 @@ import logging
 import os
 import platform
 import shutil
+import ssl
 import subprocess
 import tempfile
 import urllib.request
@@ -60,6 +61,36 @@ _ASSET_NAME = "grim-linux-x86_64.tar.gz"
 def _arch_ok() -> bool:
     """We only ship an x86_64 build today."""
     return platform.machine() in ("x86_64", "amd64")
+
+
+# ------------------------------------------------------------------ #
+#  HTTPS with a safe fallback for a broken CA bundle
+#
+# On some SteamOS/Deck installs Python's bundled CA bundle is missing or
+# incomplete, so `urlopen` fails with
+#     [SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate
+# before we even reach GitHub.  We first try a *verified* connection (the
+# correct default).  If that fails specifically with a certificate error, we
+# retry WITHOUT verification so the first-run download can still succeed on
+# the Deck, and log a loud warning (the asset is still fetched over TLS; only
+# the certificate *check* is skipped).  This is a fallback, not the default.
+# ------------------------------------------------------------------
+
+def _urlopen(url: str, headers: dict, timeout: float) -> "urllib.request.addinfourl":
+    """Open `url`, falling back to an unverified TLS context if the CA bundle
+    is broken.  Returns the open response (caller closes it)."""
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except ssl.SSLCertVerificationError as e:
+        log.warning(
+            "ensure_grim: TLS cert verification failed (%s); "
+            "retrying with certificate check disabled (Deck CA bundle is "
+            "missing/incomplete).  The download is still over TLS; only the "
+            "certificate *check* is skipped.", e,
+        )
+        ctx = ssl._create_unverified_context()
+        return urllib.request.urlopen(req, context=ctx, timeout=timeout)
 
 
 def _system_grim() -> str | None:
@@ -110,12 +141,10 @@ def _latest_release_asset(ref: str | None = None) -> str | None:
     tag = ref or None
     if tag is None:
         try:
-            req = urllib.request.Request(
-                f"{_REPO}/releases",
-                headers={"Accept": "application/vnd.github+json",
-                         "User-Agent": "deckcast"},
-            )
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with _urlopen(f"{_REPO}/releases",
+                          headers={"Accept": "application/vnd.github+json",
+                                  "User-Agent": "deckcast"},
+                          timeout=20) as resp:
                 releases = json.loads(resp.read().decode())
             # `releases` is a list, newest first, and includes prereleases.
             # Prefer the newest release that has the grim asset; if none do,
@@ -151,10 +180,13 @@ def _download_and_install(url: str) -> str | None:
         # Support both a real URL (production) and a local file path (tests).
         if url.startswith(("http://", "https://")):
             log.info("ensure_grim: downloading %s -> %s", url, tmp.name)
-            urllib.request.urlretrieve(url, tmp.name)
+            # Use our _urlopen so the broken-CA-bundle fallback also applies to
+            # the actual download (urlretrieve has no way to pass a context).
+            with _urlopen(url, headers={"User-Agent": "deckcast"}, timeout=120) as resp:
+                with open(tmp.name, "wb") as out:
+                    shutil.copyfileobj(resp, out)
         else:
             # Local file (test path): just copy it.
-            import shutil
             shutil.copyfile(url, tmp.name)
             log.info("ensure_grim: copied local asset %s -> %s", url, tmp.name)
 

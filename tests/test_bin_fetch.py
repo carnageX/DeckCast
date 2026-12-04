@@ -120,6 +120,42 @@ class TestLatestReleaseAsset(unittest.TestCase):
             url = bf._latest_release_asset("v9.9.9-pre.1")
         self.assertIn("v9.9.9-pre.1", url)
 
+    def test_ssl_cert_failure_falls_back_to_unverified(self):
+        """Regression (Deck log 2026-12-03): a broken CA bundle raises
+        SSLCertVerificationError on the verified attempt.  _urlopen must retry
+        with an unverified context instead of failing the whole download.
+        """
+        import io
+        import ssl as _ssl
+        import json as _json
+
+        releases = [{"tag_name": "v0.1.5-pre.11", "prerelease": True,
+                     "assets": [{"name": "grim-linux-x86_64.tar.gz"}]}]
+        body = _json.dumps(releases).encode()
+
+        class _Resp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        calls = []
+        def _fake_urlopen(req, timeout=None, context=None, **kw):
+            calls.append(context)
+            # First call (verified, context=None) fails with a cert error;
+            # the retry (unverified context) succeeds.
+            if context is None:
+                raise _ssl.SSLCertVerificationError("unable to get local issuer certificate")
+            return _Resp(body)
+
+        with unittest.mock.patch.object(bf.urllib.request, "urlopen", _fake_urlopen):
+            url = bf._latest_release_asset()
+        self.assertIsNotNone(url)
+        self.assertIn("v0.1.5-pre.11", url)
+        # Two attempts: verified first (None), then the unverified fallback.
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0])
+        self.assertIsNotNone(calls[1])
+        self.assertIsInstance(calls[1], _ssl.SSLContext)
+
 
 class TestDownloadAndInstall(unittest.TestCase):
     """Exercise the real extraction path with a local tarball (no network)."""
