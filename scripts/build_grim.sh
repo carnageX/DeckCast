@@ -19,7 +19,10 @@
 # ============================================================================
 set -euo pipefail
 
-GRIM_VERSION="${GRIM_VERSION:-master}"
+# Pin to a known-good release tag rather than `master` (which is a moving
+# target that keeps breaking the build).  v1.4.0 is the current release.
+# Override with GRIM_VERSION=<tag> if needed.
+GRIM_VERSION="${GRIM_VERSION:-v1.4.0}"
 OUT_DIR="${OUT_DIR:-dist-grim}"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -53,7 +56,7 @@ log "Cloning grim @ ${GRIM_VERSION}"
 git clone --depth 1 --branch "$GRIM_VERSION" \
     https://github.com/emersion/grim.git "$WORK_DIR/grim"
 
-log "Configuring (meson, static build)"
+log "Configuring (meson)"
 cd "$WORK_DIR/grim"
 # Both `jpeg` and `man-pages` are meson *feature* options (enabled/disabled/auto),
 # NOT booleans — passing true/false to them is a meson error.
@@ -61,14 +64,25 @@ cd "$WORK_DIR/grim"
 # -Dman-pages=disabled-> skip man pages (no scdoc needed)
 # -Dbuildtype=release -> optimised
 # -Dwerror=false      -> don't fail on compiler warnings (newer gcc is stricter)
-meson setup build \
+if ! meson setup build \
     -Dbuildtype=release \
     -Djpeg=enabled \
     -Dman-pages=disabled \
-    -Dwerror=false
+    -Dwerror=false; then
+    log "!!! meson setup FAILED — dumping meson-log.txt"
+    echo "================ meson-log.txt (tail) ================"
+    tail -n 60 build/meson-logs/meson-log.txt 2>/dev/null || echo "(no meson-log.txt)"
+    echo "======================================================="
+    exit 1
+fi
+log "meson setup OK"
 
 log "Compiling (ninja)"
-ninja -C build
+if ! ninja -C build; then
+    log "!!! ninja FAILED — this is a compile error; the output above names the file/line"
+    exit 1
+fi
+log "ninja OK"
 
 GRIM_BIN="$WORK_DIR/grim/build/grim"
 if [ ! -f "$GRIM_BIN" ]; then
