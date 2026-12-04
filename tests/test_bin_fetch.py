@@ -156,6 +156,61 @@ class TestLatestReleaseAsset(unittest.TestCase):
         self.assertIsNotNone(calls[1])
         self.assertIsInstance(calls[1], _ssl.SSLContext)
 
+    def test_ssl_cert_failure_wrapped_in_urlerror_falls_back(self):
+        """Regression (Deck log 2026-12-03 20:36, v0.1.5-pre.13 installed):
+        on the Deck the cert error is raised *wrapped* in a
+        urllib.error.URLError (log shows '<urlopen error [SSL:
+        CERTIFICATE_VERIFY_FAILED] …>'), NOT as a bare SSLCertVerificationError.
+        An except clause matching only the bare type misses it and the whole
+        release query fails -> 'no grim asset URL available'.  _urlopen must
+        unwrap and still fall back.
+        """
+        import io
+        import ssl as _ssl
+        import json as _json
+        import urllib.error as _ue
+
+        releases = [{"tag_name": "v0.1.5-pre.13", "prerelease": True,
+                     "assets": [{"name": "grim-linux-x86_64.tar.gz"}]}]
+        body = _json.dumps(releases).encode()
+
+        class _Resp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        calls = []
+        def _fake_urlopen(req, timeout=None, context=None, **kw):
+            calls.append(context)
+            if context is None:
+                # Exactly how the Deck raises it: URLError wrapping the SSL err.
+                raise _ue.URLError(_ssl.SSLCertVerificationError(
+                    "unable to get local issuer certificate"))
+            return _Resp(body)
+
+        with unittest.mock.patch.object(bf.urllib.request, "urlopen", _fake_urlopen):
+            url = bf._latest_release_asset()
+        self.assertIsNotNone(url)
+        self.assertIn("v0.1.5-pre.13", url)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0])
+        self.assertIsNotNone(calls[1])
+
+    def test_non_cert_error_is_not_swallowed(self):
+        """A genuinely different network error (e.g. DNS) must propagate out of
+        _urlopen (it is not a cert failure, so no unverified retry).  The
+        caller (ensure_grim/_latest_release_asset) then logs it and returns
+        None — that is the intended graceful path, but _urlopen itself must
+        NOT mask it.
+        """
+        import urllib.error as _ue
+
+        def _fake_urlopen(req, timeout=None, context=None, **kw):
+            raise _ue.URLError("Name or service not known")
+
+        with unittest.mock.patch.object(bf.urllib.request, "urlopen", _fake_urlopen):
+            with self.assertRaises(_ue.URLError):
+                bf._urlopen("https://api.github.com/releases", {}, 10.0)
+
 
 class TestDownloadAndInstall(unittest.TestCase):
     """Exercise the real extraction path with a local tarball (no network)."""

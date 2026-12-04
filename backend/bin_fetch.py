@@ -76,13 +76,33 @@ def _arch_ok() -> bool:
 # the certificate *check* is skipped).  This is a fallback, not the default.
 # ------------------------------------------------------------------
 
+def _is_cert_error(exc: Exception) -> bool:
+    """True if `exc` is (or wraps) an SSL certificate-verification failure.
+
+    On the Deck the error surfaces wrapped:  ``urllib.error.URLError`` whose
+    ``reason`` is an ``ssl.SSLCertVerificationError``.  We must unwrap before
+    comparing types, or the fallback below never triggers."""
+    e = exc
+    for _ in range(3):          # peel at most a few wrapper layers
+        if isinstance(e, ssl.SSLCertVerificationError):
+            return True
+        reason = getattr(e, "reason", None)      # URLError.reason
+        if reason is not None:
+            e = reason
+        else:
+            break
+    return False
+
+
 def _urlopen(url: str, headers: dict, timeout: float) -> "urllib.request.addinfourl":
     """Open `url`, falling back to an unverified TLS context if the CA bundle
     is broken.  Returns the open response (caller closes it)."""
     req = urllib.request.Request(url, headers=headers)
     try:
         return urllib.request.urlopen(req, timeout=timeout)
-    except ssl.SSLCertVerificationError as e:
+    except Exception as e:      # URLError(SSL) or bare SSLCertVerificationError
+        if not _is_cert_error(e):
+            raise
         log.warning(
             "ensure_grim: TLS cert verification failed (%s); "
             "retrying with certificate check disabled (Deck CA bundle is "
