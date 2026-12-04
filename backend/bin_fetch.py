@@ -189,11 +189,18 @@ def ensure_grim(ref: str | None = None, timeout: int = 60) -> str | None:
     return _download_and_install(url)
 
 
-def grim_env(grim_path: str) -> dict:
-    """Environment to run `grim` with on the Deck.
+def grim_env(grim_path: str, use_bundled_libs: bool = False) -> dict:
+    """Environment to run `grim` with.
 
-    Adds LD_LIBRARY_PATH for the bundled libs (only when using the downloaded
-    copy) and the Wayland session vars grim needs to reach KWin.
+    `use_bundled_libs=False` (default): rely on the *system's* shared libraries.
+    On the Deck (a Wayland/Arch system) all of grim's deps — libwayland-client,
+    libpixman, libpng, libz, libjpeg — are already present and mutually
+    consistent, so this is the correct and safest path.
+
+    `use_bundled_libs=True`: prepend the bundled lib/ dir to LD_LIBRARY_PATH.
+    Used only as a *fallback* when the system run fails (e.g. a minimal Linux
+    box missing one of the libs).  We never bundle libc/ld-linux, so the target
+    system always supplies the C runtime.
     """
     env = dict(os.environ)
     # Wayland session (the Deck's KWin).
@@ -201,17 +208,15 @@ def grim_env(grim_path: str) -> dict:
     env.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
     env.setdefault("HOME", os.environ.get("HOME", "/home/deck"))
 
-    # If we're using the bundled copy, point LD_LIBRARY_PATH at its lib dir so
-    # the shared deps resolve to the versions we shipped (not the system's).
-    if _LIB_DIR and os.path.isdir(_LIB_DIR) and _LOCAL_GRIM in grim_path:
+    if (use_bundled_libs and _LIB_DIR and os.path.isdir(_LIB_DIR)
+            and os.path.exists(os.path.join(_LIB_DIR, "libwayland-client.so.0"))):
         existing = env.get("LD_LIBRARY_PATH", "")
         env["LD_LIBRARY_PATH"] = _LIB_DIR + (os.pathsep + existing if existing else "")
     return env
 
 
-def capture_png(grim_path: str, out_path: str, timeout: float = 8.0) -> bool:
-    """Take one full-screen PNG using grim. Returns True on success."""
-    env = grim_env(grim_path)
+def _run_grim(grim_path: str, out_path: str, env: dict, timeout: float):
+    """Run grim once. Returns (ok, stderr_text)."""
     try:
         proc = subprocess.run(
             [grim_path, out_path],
@@ -221,20 +226,29 @@ def capture_png(grim_path: str, out_path: str, timeout: float = 8.0) -> bool:
             timeout=timeout,
         )
     except FileNotFoundError:
-        log.warning("capture_png: grim not found at %s", grim_path)
-        return False
+        return False, "grim not found"
     except subprocess.TimeoutExpired:
-        log.warning("capture_png: grim timed out after %ss", timeout)
-        return False
+        return False, f"grim timed out after {timeout}s"
     except Exception as e:
-        log.warning("capture_png: grim failed: %s", e)
-        return False
-
+        return False, str(e)
     if proc.returncode != 0 or not os.path.exists(out_path):
-        log.warning(
-            "capture_png: grim rc=%s stderr=%s",
-            proc.returncode,
-            proc.stderr.decode(errors="replace")[:300],
-        )
-        return False
-    return True
+        return False, proc.stderr.decode(errors="replace")[:300]
+    return True, ""
+
+
+def capture_png(grim_path: str, out_path: str, timeout: float = 8.0) -> bool:
+    """Take one full-screen PNG using grim. Returns True on success.
+
+    Tries the system's shared libraries first (correct on the Deck), and only
+    falls back to the bundled lib/ dir if that fails (e.g. a missing dep on a
+    minimal box).  This avoids ever forcing a mismatched libc onto the process.
+    """
+    ok, err = _run_grim(grim_path, out_path, grim_env(grim_path, use_bundled_libs=False), timeout)
+    if ok:
+        return True
+    log.info("capture_png: system-lib run failed (%s); retrying with bundled libs", err)
+    ok2, err2 = _run_grim(grim_path, out_path, grim_env(grim_path, use_bundled_libs=True), timeout)
+    if ok2:
+        return True
+    log.warning("capture_png: grim failed both ways. system: %s | bundled: %s", err, err2)
+    return False

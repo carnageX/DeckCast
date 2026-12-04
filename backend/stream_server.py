@@ -108,17 +108,13 @@ def _build_pipeline(grim_path: str | None = None) -> list:
     # Embed the resolved grim path (single-quoted; it's a trusted absolute path
     # we produced, but guard anyway).
     grim_safe = grim_path.replace("'", "'\\''")
-    # Bundled libs live alongside grim (…/bin/grim  →  …/bin/lib), per the
-    # asset layout produced by scripts/build_grim.sh.  Only apply LD_LIBRARY_
-    # PATH when we actually have a bundled lib/ dir (i.e. the downloaded copy,
-    # not a system grim).
+    # On the Deck (a Wayland/Arch system) grim's deps — libwayland-client,
+    # libpixman, libpng, libz, libjpeg — are already present, so we do NOT
+    # force LD_LIBRARY_PATH (doing so risks a mismatched libc).  We only set it
+    # as a fallback when a bundled lib/ dir exists AND the system lacks the
+    # lib, mirroring bin_fetch.capture_png()'s system-first / bundled-fallback.
     lib_dir = os.path.join(os.path.dirname(grim_path), "lib")
-    if not (os.path.isdir(lib_dir) and os.path.exists(os.path.join(lib_dir, "libwayland-client.so"))):
-        lib_dir = ""
-    ld_prefix = (
-        f"export LD_LIBRARY_PATH='{lib_dir}'${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}; "
-        if lib_dir else ""
-    )
+    ld_prefix = ""
 
     pipeline_script = r"""
 set -e

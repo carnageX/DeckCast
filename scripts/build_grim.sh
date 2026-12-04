@@ -23,7 +23,13 @@ set -euo pipefail
 # target that keeps breaking the build).  v1.4.0 is the current release.
 # Override with GRIM_VERSION=<tag> if needed.
 GRIM_VERSION="${GRIM_VERSION:-v1.4.0}"
-OUT_DIR="${OUT_DIR:-dist-grim}"
+
+# IMPORTANT: OUT_DIR must be ABSOLUTE.  The script `cd`s into the /tmp clone
+# to run meson/ninja, so a *relative* OUT_DIR would end up inside the throwaway
+# clone and be invisible to the CI step that tars it up.  Anchor it to the
+# directory the script was invoked from (the repo working dir in CI).
+REPO_DIR="$(pwd)"
+OUT_DIR="${OUT_DIR:-${REPO_DIR}/dist-grim}"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
@@ -117,10 +123,19 @@ chmod +x "$OUT_DIR/grim"
 # is precisely what grim needs at runtime.
 log "Collecting linked shared libraries into ${OUT_DIR}/lib"
 mkdir -p "$OUT_DIR/lib"
+# Bundle the deps grim needs, EXCLUDING the C library (libc.so.6) and the
+# dynamic linker (ld-linux).  Those must come from the *target* system (the
+# Deck) — shipping a mismatched libc from the build image and forcing it via
+# LD_LIBRARY_PATH would crash the process.  The Wayland desktop (incl. the
+# Deck) already provides libc + ld-linux.
 ldd "$GRIM_BIN" 2>/dev/null | awk '/=>/ {print $3}' | sort -u | while read -r so; do
-    if [ -f "$so" ]; then
-        cp -L "$so" "$OUT_DIR/lib/" || echo "  warn: could not copy $so"
-    fi
+    base="$(basename "$so")"
+    case "$base" in
+        libc.so*|ld-linux*|ld-*) echo "  skip (system libc/linker): $base" ;;
+        *) if [ -f "$so" ]; then
+               cp -L "$so" "$OUT_DIR/lib/" || echo "  warn: could not copy $so"
+           fi ;;
+    esac
 done
 # Ensure libwayland-client is present (the one grim truly needs); if ldd
 # didn't surface it, pull it from the standard Ubuntu location.
