@@ -155,16 +155,52 @@ class TestX11Capture(unittest.TestCase):
         os.unlink(out)
 
     def test_xauth_path_finds_runtime_dir_cookie(self):
-        """The Deck stores the X cookie at /run/user/1000/xauth_XXXXXX (a
-        random-suffix temp file), NOT ~/.Xauthority.  _xauth_path() must
-        discover it via glob (verified on the user's Deck:
-        XAUTHORITY=/run/user/1000/xauth_JBwoSc)."""
+        """Last resort: when no session process is found, _xauth_path() falls
+        back to globbing the runtime dir for xauth_*."""
         import glob
         fake = "/run/user/1000/xauth_ABC123"
-        with unittest.mock.patch.object(bf.os.path, "exists", return_value=False), \
+        with unittest.mock.patch.object(bf, "_session_xauth", return_value=None), \
+             unittest.mock.patch.object(bf.os.path, "exists", return_value=False), \
              unittest.mock.patch.object(glob, "glob", return_value=[fake]), \
              unittest.mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(bf._xauth_path(), fake)
+
+    def test_session_xauth_reads_live_cookie_from_proc(self):
+        """Regression (Deck log 2026-12-04 09:24): /run/user/1000/ holds
+        MULTIPLE xauth_* files; glob picked a stale one (xauth_Dvtray) while
+        the live X server for :0 only accepted xauth_nWYMDP.  _session_xauth()
+        must read the XAUTHORITY from the live session process's environ
+        (kwin_wayland / plasma) instead of guessing."""
+        live = "/run/user/1000/xauth_nWYMDP"
+        # A fake /proc entry: comm=kwin_wayland, environ has our cookie.
+        # Match by the LAST path component (platform-independent: on Windows
+        # os.path.join uses backslashes, so a literal "/comm" endswith would
+        # miss; comparing to the basename is robust on both).
+        def fake_open(path, *a, **k):
+            import io, os as _os
+            base = _os.path.basename(path)
+            if base == "comm":
+                return io.StringIO("kwin_wayland\n")
+            if base == "environ":
+                return io.BytesIO(b"DISPLAY=:0\0XAUTHORITY=" + live.encode() + b"\0WAYLAND_DISPLAY=wayland-0\0")
+            raise FileNotFoundError(path)
+        import glob
+        with unittest.mock.patch.object(bf.os.path, "exists", lambda p: p == live), \
+             unittest.mock.patch("builtins.open", side_effect=fake_open), \
+             unittest.mock.patch.object(glob, "glob", return_value=[f"/proc/1234", f"/proc/5678"]):
+            found = bf._session_xauth()
+        self.assertEqual(found, live)
+
+    def test_xauth_path_prefers_session_over_glob(self):
+        # The live session cookie must win over a (stale) glob hit.
+        live = "/run/user/1000/xauth_nWYMDP"
+        stale = "/run/user/1000/xauth_Dvtray"
+        import glob
+        with unittest.mock.patch.object(bf, "_session_xauth", return_value=live), \
+             unittest.mock.patch.object(bf.os.path, "exists", return_value=True), \
+             unittest.mock.patch.object(glob, "glob", return_value=[stale]), \
+             unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(bf._xauth_path(), live)
 
     def test_xauth_path_prefers_env(self):
         # An explicit XAUTHORITY in the env wins over any file discovery.

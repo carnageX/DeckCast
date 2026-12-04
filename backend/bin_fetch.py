@@ -411,32 +411,65 @@ def _x11_available() -> bool:
     return sys.platform == "linux"
 
 
+def _session_xauth() -> str | None:
+    """Read XAUTHORITY from the LIVE desktop session's process environment.
+
+    The plugin's env lacks XAUTHORITY (Decky launches non-interactively), so
+    x11grab fails with 'Authorization required, but no authorization protocol
+    specified'.  Worse, /run/user/1000/ can hold MULTIPLE xauth_* files (one
+    per X server session), so globbing and taking the first is unreliable — on
+    the user's Deck that picked a stale cookie (xauth_Dvtray) while the live
+    X server for :0 only accepted xauth_nWYMDP.  The authoritative source is
+    the XAUTHORITY of the process that OWNS the session.  Find the X session
+    process (kwin/plasma-wayland-shell/xinit etc.) and read its environ.
+    """
+    import glob as _glob
+    import re as _re
+    # Candidate session processes that carry XAUTHORITY in their env.
+    markers = ("kwin", "plasma", "wayland", "xinit", "startplasma", "xfce", "gnome-session")
+    for pid_dir in _glob.glob("/proc/[0-9]*"):
+        try:
+            with open(os.path.join(pid_dir, "comm"), "r") as f:
+                comm = f.read().strip().lower()
+            if not any(m in comm for m in markers):
+                continue
+            with open(os.path.join(pid_dir, "environ"), "rb") as f:
+                env = f.read().decode(errors="replace")
+        except (OSError, PermissionError):
+            continue
+        # environ is NUL-separated KEY=VALUE pairs.
+        m = _re.search(r"(?:^|\0)XAUTHORITY=([^\0]+)", env)
+        if m and os.path.exists(m.group(1)):
+            return m.group(1)
+    return None
+
+
 def _xauth_path() -> str | None:
     """Locate the X authority cookie so ffmpeg can open the display.
 
-    The plugin's process env lacks XAUTHORITY (Decky launches non-interactively),
-    so x11grab fails with 'Authorization required, but no authorization
-    protocol specified'.  Where the cookie lives varies:
-      - classic X11:  ~/.Xauthority  (or /home/<user>/.Xauthority)
-      - the Deck:     /run/user/1000/xauth_XXXXXX  (a runtime-dir temp file,
-                      the suffix is random, so it must be discovered, not
-                      hardcoded — verified on the user's Deck:
-                      XAUTHORITY=/run/user/1000/xauth_JBwoSc)
-    Try an existing file in that order; return None if none is found.
+    Order (most authoritative first):
+      1. XAUTHORITY already in our env (rare for a plugin, but honor it).
+      2. The LIVE desktop session's XAUTHORITY (read from the X session
+         process's /proc/<pid>/environ) — the cookie the running X server
+         actually accepts.  THIS is the one that works on the Deck.
+      3. Classic ~/.Xauthority / /home/deck/.Xauthority.
+      4. Last resort: glob the runtime dir for xauth_* (may pick a stale one).
     """
     if os.environ.get("XAUTHORITY"):
         return os.environ["XAUTHORITY"]
 
-    candidates = [
+    live = _session_xauth()
+    if live:
+        return live
+
+    for cand in (
         os.path.join(os.path.expanduser("~"), ".Xauthority"),
         "/home/deck/.Xauthority",
-    ]
-    for cand in candidates:
+    ):
         if os.path.exists(cand):
             return cand
 
-    # Deck: discover the runtime-dir cookie (/run/user/<uid>/xauth_XXXXXX).
-    # Glob the xauth_* pattern since the suffix is random.
+    # Last resort: discover a runtime-dir cookie.
     import glob
     rt = os.environ.get("XDG_RUNTIME_DIR")
     search_dirs = [rt] if rt else ["/run/user/1000"]
@@ -490,7 +523,11 @@ def _run_x11grab(out_path: str, display: str | None = None,
     except Exception as e:
         return False, str(e)
     if proc.returncode != 0 or not os.path.exists(out_path):
-        return False, proc.stderr.decode(errors="replace")[:300]
+        # Include the DISPLAY/XAUTHORITY we used so the log is self-diagnosing
+        # (a wrong XAUTHORITY is the #1 cause of 'Authorization required').
+        err = proc.stderr.decode(errors="replace")[:300]
+        detail = f"DISPLAY={env.get('DISPLAY')} XAUTHORITY={env.get('XAUTHORITY') or '(none)'}"
+        return False, f"{err}  [{detail}]"
     return True, ""
 
 
