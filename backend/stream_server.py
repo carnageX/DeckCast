@@ -112,8 +112,18 @@ def _build_pipeline(grim_path: str | None = None) -> list:
 
     # Build the capture loop.  Prefer x11grab; fall back to grim.
     if x11_ok:
+        # The plugin's env lacks DISPLAY/XAUTHORITY (Decky launches
+        # non-interactively), so set them explicitly.  XAUTHORITY points at the
+        # X cookie so ffmpeg can authenticate (without it x11grab fails with
+        # "Authorization required, but no authorization protocol specified").
+        from .bin_fetch import _xauth_path
+        xauth = _xauth_path() or ""
+        auth_env = f"DISPLAY='{display}'"
+        if xauth:
+            auth_env += f" XAUTHORITY='{xauth}'"
         # x11grab input is "<display>.<screen>" -> ":0.0" (NOT ":0:0.0").
         cap_cmd = (
+            f"env {auth_env} "
             'ffmpeg -hide_banner -loglevel error -f x11grab '
             '-video_size 1280x800 -framerate 1 -i '
             + f"'{display}.0'"

@@ -411,6 +411,28 @@ def _x11_available() -> bool:
     return sys.platform == "linux"
 
 
+def _xauth_path() -> str | None:
+    """Locate the X authority cookie so ffmpeg can open the display.
+
+    The plugin's process env lacks XAUTHORITY (Decky launches non-interactively),
+    so x11grab fails with 'Authorization required, but no authorization
+    protocol specified'.  On the Deck the cookie lives at the standard X11
+    location for the logged-in user.  Prefer an existing file; otherwise return
+    the conventional path (it may not exist on non-Deck Linux, which is fine —
+    the caller only uses it when DISPLAY is actually set on the Deck).
+    """
+    if os.environ.get("XAUTHORITY"):
+        return os.environ["XAUTHORITY"]
+    home = os.path.expanduser("~")
+    for cand in (
+        os.path.join(home, ".Xauthority"),
+        "/home/deck/.Xauthority",
+    ):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
 def _run_x11grab(out_path: str, display: str | None = None,
                  timeout: float = 8.0) -> tuple[bool, str]:
     """Capture one full-screen PNG via ffmpeg x11grab (XWayland)."""
@@ -424,6 +446,7 @@ def _run_x11grab(out_path: str, display: str | None = None,
         display = ":0"
     if display and not display.startswith(":"):
         display = ":" + display
+
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-f", "x11grab",
@@ -433,9 +456,17 @@ def _run_x11grab(out_path: str, display: str | None = None,
         "-frames:v", "1",
         "-y", out_path,
     ]
+    # The plugin's env lacks DISPLAY/XAUTHORITY, so set them explicitly so
+    # ffmpeg can authenticate to the X server.
+    env = dict(os.environ)
+    env["DISPLAY"] = display
+    xauth = _xauth_path()
+    if xauth:
+        env["XAUTHORITY"] = xauth
     try:
         proc = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=timeout, env=env,
         )
     except FileNotFoundError:
         return False, "ffmpeg not found"

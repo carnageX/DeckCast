@@ -125,6 +125,35 @@ class TestX11Capture(unittest.TestCase):
         self.assertIn("-frames:v", cmd)
         os.unlink(out)
 
+    def test_run_x11grab_injects_display_and_xauthority(self):
+        """Regression (Deck log 2026-12-04 08:01): the plugin's env lacks
+        DISPLAY/XAUTHORITY, so x11grab failed with 'Authorization required,
+        but no authorization protocol specified'.  _run_x11grab must pass
+        both into the subprocess env so ffmpeg can open the X server."""
+        captured = {}
+        def fake_run(cmd, *a, **k):
+            captured["env"] = k.get("env")
+            class R: returncode = 0
+            R.stderr = b""
+            return R()
+        import tempfile
+        fd, out = tempfile.mkstemp(suffix=".png"); os.close(fd)
+        fake_xauth = "/home/deck/.Xauthority"
+        # exists() is True for both the output file and the fake cookie, so the
+        # success path and _xauth_path() both resolve.
+        def _exists(p):
+            return p == out or p == fake_xauth
+        with unittest.mock.patch.object(bf.os.path, "exists", _exists), \
+             unittest.mock.patch.object(bf.subprocess, "run", side_effect=fake_run), \
+             unittest.mock.patch.dict(os.environ, {}, clear=True), \
+             unittest.mock.patch.object(bf.sys, "platform", "linux", create=True):
+            ok, err = bf._run_x11grab(out)
+        self.assertTrue(ok)
+        env = captured["env"]
+        self.assertEqual(env.get("DISPLAY"), ":0")
+        self.assertEqual(env.get("XAUTHORITY"), fake_xauth)
+        os.unlink(out)
+
     def test_capture_png_best_prefers_x11grab(self):
         # When x11grab is available and succeeds, it must be used (not grim).
         import tempfile
