@@ -85,13 +85,24 @@ class TestX11Capture(unittest.TestCase):
     (XWayland), not grim/wlr-screencopy.  These tests lock in the preference
     order of capture_png_best() and the shape of the x11grab command."""
 
-    def test_x11_available_requires_display_and_ffmpeg(self):
+    def test_x11_available_requires_ffmpeg(self):
+        # ffmpeg missing -> never available, regardless of display/platform.
+        with unittest.mock.patch.object(bf.shutil, "which", return_value=None):
+            self.assertFalse(bf._x11_available())
+
+    def test_x11_available_with_display(self):
+        # ffmpeg present + DISPLAY set -> available on any platform.
         with unittest.mock.patch.object(bf.shutil, "which", return_value="/usr/bin/ffmpeg"), \
              unittest.mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
             self.assertTrue(bf._x11_available())
+
+    def test_x11_available_on_linux_without_display(self):
+        # On Linux (the Deck) XWayland is always on :0 even if the plugin's
+        # env lacks DISPLAY, so ffmpeg-present is enough.
         with unittest.mock.patch.object(bf.shutil, "which", return_value="/usr/bin/ffmpeg"), \
-             unittest.mock.patch.dict(os.environ, {}, clear=True):
-            self.assertFalse(bf._x11_available())
+             unittest.mock.patch.dict(os.environ, {}, clear=True), \
+             unittest.mock.patch.object(bf.sys, "platform", "linux", create=True):
+            self.assertTrue(bf._x11_available())
 
     def test_run_x11grab_builds_correct_command(self):
         # Capture the exact argv ffmpeg is invoked with.

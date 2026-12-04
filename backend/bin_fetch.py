@@ -37,6 +37,7 @@ import platform
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import urllib.request
 
@@ -394,10 +395,20 @@ def capture_png(grim_path: str, out_path: str, timeout: float = 8.0) -> bool:
 # verified working (produces a real PNG) on the user's Deck.
 
 def _x11_available() -> bool:
-    """True if ffmpeg is on PATH and an X display is set (XWayland running)."""
+    """True if ffmpeg is on PATH and an X display is usable.
+
+    On the Steam Deck XWayland always runs on display :0, but the plugin's
+    process environment does NOT inherit DISPLAY (Decky launches it from a
+    non-interactive context).  So on Linux we treat "ffmpeg present" as
+    "x11grab usable" and default the display to :0 — matching how the user's
+    manual test worked (their shell had DISPLAY=:0).
+    """
     if not shutil.which("ffmpeg"):
         return False
-    return bool(os.environ.get("DISPLAY"))
+    if os.environ.get("DISPLAY"):
+        return True
+    # No DISPLAY in the env, but on Linux (the Deck) XWayland is on :0.
+    return sys.platform == "linux"
 
 
 def _run_x11grab(out_path: str, display: str | None = None,
@@ -406,8 +417,12 @@ def _run_x11grab(out_path: str, display: str | None = None,
     # DISPLAY is the form ":0" (colon + display number).  x11grab's input is
     # "<display>.<screen>", i.e. ":0" -> ":0.0".  (Not ":0:0.0" — that would be
     # a syntax error; the display number already carries the leading colon.)
-    display = display or os.environ.get("DISPLAY", ":0")
-    if not display.startswith(":"):
+    # Default to ":0" on Linux (the Deck) because the plugin's env may lack
+    # DISPLAY even though XWayland is running there.
+    display = display or os.environ.get("DISPLAY")
+    if not display and sys.platform == "linux":
+        display = ":0"
+    if display and not display.startswith(":"):
         display = ":" + display
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",

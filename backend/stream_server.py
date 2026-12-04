@@ -96,16 +96,22 @@ def _build_pipeline(grim_path: str | None = None) -> list:
     # Deck's KWin does NOT serve the `wlr-screencopy` protocol that `grim`
     # needs, so grim fails with "compositor doesn't support wlr-screencopy-
     # unstable-v1".  What DOES work on the Deck (verified) is ffmpeg's
-    # `x11grab` against XWayland's X server.  Use x11grab ONLY when DISPLAY is
-    # actually set (the Deck's case: XWayland running on :0).  Do NOT default
-    # DISPLAY to ":0" — that would make the "no display" and "rejected" branches
-    # unreachable, and would point x11grab at a display that may not exist.
+    # `x11grab` against XWayland's X server.  Use x11grab when ffmpeg is
+    # actually present AND we're on Linux (the Deck's case: XWayland on :0).
+    # The plugin's env may lack DISPLAY (Decky launches non-interactively), so
+    # don't require it — default to :0 on Linux.  But DO require ffmpeg, so that
+    # a Linux CI runner without ffmpeg still falls back to grim / rejects
+    # (the tests rely on that).
+    import shutil as _shutil
+    x11_ok = _shutil.which("ffmpeg") is not None and sys.platform == "linux"
     display = os.environ.get("DISPLAY") or ""
+    if not display and x11_ok:
+        display = ":0"          # the Deck's XWayland display
     if display and not display.startswith(":"):
         display = ":" + display   # x11grab wants ":N", not "N"
 
     # Build the capture loop.  Prefer x11grab; fall back to grim.
-    if display:
+    if x11_ok:
         # x11grab input is "<display>.<screen>" -> ":0.0" (NOT ":0:0.0").
         cap_cmd = (
             'ffmpeg -hide_banner -loglevel error -f x11grab '
