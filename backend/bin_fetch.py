@@ -97,22 +97,39 @@ def find_grim() -> str | None:
 def _latest_release_asset(ref: str | None = None) -> str | None:
     """Return the download URL for the grim asset from a DeckCast release.
 
-    If `ref` is given (tag or branch), use it directly; otherwise query the
-    latest release via the GitHub API.
+    If `ref` is given (tag or branch), use it directly.  Otherwise query the
+    GitHub API for the newest release that *actually* has the asset attached.
+
+    Important: we must NOT use `/releases/latest`.  That endpoint returns the
+    most recent *non-prerelease* release, and every DeckCast release is a
+    prerelease (``v0.1.x-pre.N``) — so ``/releases/latest`` returns 404 and
+    the first-run download silently fails.  We therefore list ``/releases``
+    (which *includes* prereleases) and pick the newest one that ships
+    ``grim-linux-x86_64.tar.gz``.
     """
     tag = ref or None
     if tag is None:
         try:
             req = urllib.request.Request(
-                f"{_REPO}/releases/latest",
+                f"{_REPO}/releases",
                 headers={"Accept": "application/vnd.github+json",
                          "User-Agent": "deckcast"},
             )
             with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode())
-            tag = data.get("tag_name")
+                releases = json.loads(resp.read().decode())
+            # `releases` is a list, newest first, and includes prereleases.
+            # Prefer the newest release that has the grim asset; if none do,
+            # fall back to the newest release overall.
+            for rel in releases:
+                if not rel.get("assets"):
+                    continue
+                if any(a.get("name") == _ASSET_NAME for a in rel["assets"]):
+                    tag = rel.get("tag_name")
+                    break
+            if not tag:
+                tag = (releases or [{}])[0].get("tag_name")
         except Exception as e:
-            log.warning("ensure_grim: could not query latest release: %s", e)
+            log.warning("ensure_grim: could not query releases: %s", e)
             return None
     if not tag:
         return None

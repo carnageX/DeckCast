@@ -64,6 +64,63 @@ class TestGrimEnv(unittest.TestCase):
         self.assertIn("WAYLAND_DISPLAY", env)
 
 
+class TestLatestReleaseAsset(unittest.TestCase):
+    """Pin the prerelease-aware selection.
+
+    Regression (DeckCast): every release is a prerelease (v0.1.x-pre.N), so
+    ``/releases/latest`` (non-prerelease only) returns 404 and the first-run
+    download fails.  We must list ``/releases`` (which includes prereleases)
+    and pick the newest one that ships the grim asset.
+    """
+
+    def _patch_api(self, releases):
+        """Replace urlopen with a fake that returns the given release list."""
+        import io
+        import json as _json
+        class _Resp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        def _fake_urlopen(req, timeout=None, **kw):
+            body = _json.dumps(releases).encode()
+            return _Resp(body)
+        return unittest.mock.patch.object(bf.urllib.request, "urlopen", _fake_urlopen)
+
+    def test_prefers_newest_release_with_asset(self):
+        releases = [
+            {"tag_name": "v0.1.5-pre.11", "prerelease": True,
+             "assets": [{"name": "deckcast-v0.1.5-pre.11.zip"},
+                         {"name": "grim-linux-x86_64.tar.gz"}]},
+            {"tag_name": "v0.1.5-pre.10", "prerelease": True,
+             "assets": [{"name": "grim-linux-x86_64.tar.gz"}]},
+            {"tag_name": "v0.1.0", "prerelease": False,
+             "assets": [{"name": "deckcast-v0.1.0.zip"}]},  # no grim asset
+        ]
+        with self._patch_api(releases):
+            url = bf._latest_release_asset()
+        self.assertIsNotNone(url)
+        # Newest release WITH the asset is v0.1.5-pre.11.
+        self.assertIn("v0.1.5-pre.11", url)
+        self.assertTrue(url.endswith("grim-linux-x86_64.tar.gz"))
+
+    def test_ignores_prereleases_without_the_asset(self):
+        releases = [
+            {"tag_name": "v0.2.0-pre.1", "prerelease": True,
+             "assets": [{"name": "deckcast-v0.2.0-pre.1.zip"}]},  # no grim
+            {"tag_name": "v0.1.5-pre.10", "prerelease": True,
+             "assets": [{"name": "grim-linux-x86_64.tar.gz"}]},
+        ]
+        with self._patch_api(releases):
+            url = bf._latest_release_asset()
+        self.assertIn("v0.1.5-pre.10", url)
+        self.assertTrue(url.endswith("grim-linux-x86_64.tar.gz"))
+
+    def test_explicit_ref_bypasses_api(self):
+        # With an explicit ref, no network call is made.
+        with self._patch_api([]) as _:
+            url = bf._latest_release_asset("v9.9.9-pre.1")
+        self.assertIn("v9.9.9-pre.1", url)
+
+
 class TestDownloadAndInstall(unittest.TestCase):
     """Exercise the real extraction path with a local tarball (no network)."""
 
