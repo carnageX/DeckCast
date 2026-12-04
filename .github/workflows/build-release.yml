@@ -44,9 +44,12 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Build grim (static-friendly, bundled libs)
+      - name: Build grim (bundled libs)
         timeout-minutes: 12
+        # set -x echoes every command + args, so the log shows exactly which
+        # line of build_grim.sh failed.
         run: |
+          set -x
           echo "=== build-grim start $(date -u) ==="
           bash scripts/build_grim.sh
           echo "=== build-grim done  $(date -u) ==="
@@ -54,12 +57,29 @@ jobs:
       - name: Package grim as a release asset
         run: |
           echo "=== packaging grim asset ==="
-          # Tar the bin/ + lib/ tree into the canonical asset name.
+          echo "--- working dir ---"
+          ls -la
+          echo "--- dist-grim? ---"
+          if [ ! -d dist-grim ]; then
+            echo "!!! dist-grim/ does not exist — the build step did not produce it"
+            echo "--- searching for any grim binary in the workspace ---"
+            find . -name grim -type f 2>/dev/null || true
+            echo "--- meson build dir (if any) ---"
+            find . -path '*/build/grim' -type f 2>/dev/null || true
+            exit 1
+          fi
+          echo "--- dist-grim contents ---"
+          ls -lh dist-grim
+          # Tar the grim + lib/ tree into the canonical asset name.
           tar -czf grim-linux-x86_64.tar.gz -C dist-grim .
           ls -lh grim-linux-x86_64.tar.gz
-          # Verify the tarball contains an executable grim.
-          tar -tzf grim-linux-x86_64.tar.gz | grep -E '(^|/)grim$' || {
-            echo "ERROR: grim binary not in the asset"; exit 1; }
+          # Verify the tarball actually contains the grim binary.
+          if ! tar -tzf grim-linux-x86_64.tar.gz | grep -E '(^|/)grim$' >/dev/null; then
+            echo "!!! grim binary NOT in the asset — tarball listing:"
+            tar -tzf grim-linux-x86_64.tar.gz
+            exit 1
+          fi
+          echo "=== asset packaged OK ==="
 
       - name: Upload grim artifact
         if: always()
@@ -68,7 +88,7 @@ jobs:
         with:
           name: grim-linux-x86_64
           path: grim-linux-x86_64.tar.gz
-          if-no-files-found: error
+          if-no-files-found: warn
 
   build-and-release:
     needs: build-grim

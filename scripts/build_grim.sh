@@ -120,4 +120,7 @@ ls -lh "$OUT_DIR/lib"
 log "Result:"
 ls -lh "$OUT_DIR"
 ls -lh "$OUT_DIR/lib" 2>/dev/null || true
+echo "================= build_grim.sh OK ================="
+echo "grim at: ${OUT_DIR}/grim"
+echo "==============================================="
 log "DONE — grim is at ${OUT_DIR}/grim"
