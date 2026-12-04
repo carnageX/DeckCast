@@ -56,12 +56,53 @@ class TestBuildPipeline(unittest.TestCase):
         self.assertIn("testsrc", " ".join(pipeline))
 
     def test_pipeline_without_grim_path_is_rejected(self):
-        # On Linux, a missing/empty grim path must not produce a runnable pipeline.
+        # On Linux with NO X display and NO grim, there is no capture method —
+        # the pipeline must fail fast with a clear message (not hang).
         if sys.platform != "linux":
             self.skipTest("Linux only")
-        pipeline = ss._build_pipeline(None)
-        joined = " ".join(pipeline)
-        self.assertIn("grim not available", joined)
+        import os as _os
+        _saved = _os.environ.pop("DISPLAY", None)
+        try:
+            pipeline = ss._build_pipeline(None)
+            joined = " ".join(pipeline)
+            self.assertIn("no capture method", joined)
+        finally:
+            if _saved is not None:
+                _os.environ["DISPLAY"] = _saved
+
+    def test_pipeline_prefers_x11grab_when_display_set(self):
+        # When DISPLAY is set (the Deck's case: XWayland running), the capture
+        # source is ffmpeg x11grab — even if a grim path is also available.
+        if sys.platform != "linux":
+            self.skipTest("Linux only")
+        import os as _os
+        _saved = _os.environ.get("DISPLAY")
+        _os.environ["DISPLAY"] = ":0"
+        try:
+            pipeline = ss._build_pipeline("/usr/bin/grim")
+            script = pipeline[2]
+            self.assertIn("x11grab", script)
+            self.assertIn(":0.0", script)
+        finally:
+            if _saved is None:
+                _os.environ.pop("DISPLAY", None)
+            else:
+                _os.environ["DISPLAY"] = _saved
+
+    def test_pipeline_falls_back_to_grim_without_display(self):
+        # No X display but a grim path: use the grim loop (wlroots path).
+        if sys.platform != "linux":
+            self.skipTest("Linux only")
+        import os as _os
+        _saved = _os.environ.pop("DISPLAY", None)
+        try:
+            pipeline = ss._build_pipeline("/usr/bin/grim")
+            script = pipeline[2]
+            self.assertNotIn("x11grab", script)
+            self.assertIn("/usr/bin/grim", script)
+        finally:
+            if _saved is not None:
+                _os.environ["DISPLAY"] = _saved
 
 
 # ---------------------------------------------------------------------------

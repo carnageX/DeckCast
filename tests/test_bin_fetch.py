@@ -80,6 +80,53 @@ class TestGrimEnv(unittest.TestCase):
         self.assertIn("WAYLAND_DISPLAY", env)
 
 
+class TestX11Capture(unittest.TestCase):
+    """The method that actually works on the Steam Deck is ffmpeg x11grab
+    (XWayland), not grim/wlr-screencopy.  These tests lock in the preference
+    order of capture_png_best() and the shape of the x11grab command."""
+
+    def test_x11_available_requires_display_and_ffmpeg(self):
+        with unittest.mock.patch.object(bf.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+             unittest.mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+            self.assertTrue(bf._x11_available())
+        with unittest.mock.patch.object(bf.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+             unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(bf._x11_available())
+
+    def test_run_x11grab_builds_correct_command(self):
+        # Capture the exact argv ffmpeg is invoked with.
+        captured = {}
+        def fake_run(cmd, *a, **k):
+            captured["cmd"] = cmd
+            class R: returncode = 0
+            R.stderr = b""
+            return R()
+        import tempfile
+        fd, out = tempfile.mkstemp(suffix=".png"); os.close(fd)
+        with unittest.mock.patch.object(bf.os.path, "exists", return_value=True), \
+             unittest.mock.patch.object(bf.subprocess, "run", side_effect=fake_run), \
+             unittest.mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+            ok, err = bf._run_x11grab(out)
+        self.assertTrue(ok)
+        cmd = captured["cmd"]
+        self.assertIn("x11grab", cmd)
+        self.assertIn(":0.0", cmd)
+        self.assertIn("-frames:v", cmd)
+        os.unlink(out)
+
+    def test_capture_png_best_prefers_x11grab(self):
+        # When x11grab is available and succeeds, it must be used (not grim).
+        import tempfile
+        fd, out = tempfile.mkstemp(suffix=".png"); os.close(fd)
+        with unittest.mock.patch.object(bf, "_x11_available", return_value=True), \
+             unittest.mock.patch.object(bf, "_run_x11grab", return_value=(True, "")) as x, \
+             unittest.mock.patch.object(bf, "capture_png") as g:
+            self.assertTrue(bf.capture_png_best(out, "/usr/bin/grim"))
+            x.assert_called_once()
+            g.assert_not_called()   # grim must NOT be tried when x11grab works
+        os.unlink(out)
+
+
 class TestLatestReleaseAsset(unittest.TestCase):
     """Pin the prerelease-aware selection.
 

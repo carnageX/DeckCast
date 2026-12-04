@@ -92,29 +92,40 @@ def _build_pipeline(grim_path: str | None = None) -> list:
 
     # Linux / Steam Deck: real pipeline.
     #
-    # SteamOS 3 uses KWin (Wayland/Plasma).  The fast, low-level capture path
-    # is `grim`, which speaks the Wayland `wlr-screencopy` protocol directly to
-    # KWin (no portal round-trip, no KDE UI process to spawn).  We run `grim`
-    # in a tight loop to produce a PNG sequence, then feed it to ffmpeg's
-    # image2 demuxer alongside the PipeWire/Pulse audio, and encode to
-    # fragmented H.264 MP4 for the Chromecast.
-    if not grim_path:
-        log.error(
-            "No `grim` path supplied to _build_pipeline; "
-            "the /live stream cannot capture the screen."
-        )
-        return ["sh", "-c", "echo 'grim not available' >&2; exit 1"]
+    # SteamOS 3 runs KWin (Wayland/Plasma) WITH XWayland (DISPLAY :0).  The
+    # Deck's KWin does NOT serve the `wlr-screencopy` protocol that `grim`
+    # needs, so grim fails with "compositor doesn't support wlr-screencopy-
+    # unstable-v1".  What DOES work on the Deck (verified) is ffmpeg's
+    # `x11grab` against XWayland's X server (:0).  So the video source is an
+    # x11grab loop producing a PNG sequence; if x11grab is unavailable we fall
+    # back to a grim loop (for wlroots compositors that do serve the protocol).
+    display = os.environ.get("DISPLAY", ":0")
+    if display and not display.startswith(":"):
+        display = ":" + display   # x11grab wants ":N", not "N"
+    display = display or ""
 
-    # Embed the resolved grim path (single-quoted; it's a trusted absolute path
-    # we produced, but guard anyway).
-    grim_safe = grim_path.replace("'", "'\\''")
-    # On the Deck (a Wayland/Arch system) grim's deps — libwayland-client,
-    # libpixman, libpng, libz, libjpeg — are already present, so we do NOT
-    # force LD_LIBRARY_PATH (doing so risks a mismatched libc).  We only set it
-    # as a fallback when a bundled lib/ dir exists AND the system lacks the
-    # lib, mirroring bin_fetch.capture_png()'s system-first / bundled-fallback.
-    lib_dir = os.path.join(os.path.dirname(grim_path), "lib")
-    ld_prefix = ""
+    # Build the capture loop.  Prefer x11grab; fall back to grim.
+    if display:
+        # x11grab input is "<display>.<screen>" -> ":0.0" (NOT ":0:0.0").
+        cap_cmd = (
+            'ffmpeg -hide_banner -loglevel error -f x11grab '
+            '-video_size 1280x800 -framerate 1 -i '
+            + f"'{display}.0'"
+            + ' -frames:v 1 -y '
+            + '"$FILE"'
+        )
+        cap_kind = "x11grab"
+    elif grim_path:
+        grim_safe = grim_path.replace("'", "'\\''")
+        cap_cmd = 'env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 HOME=/home/deck ' + f"'{grim_safe}'" + ' "$FILE"'
+        cap_kind = "grim"
+    else:
+        log.error(
+            "No capture method available: no X display (DISPLAY unset) and "
+            "no grim path supplied to _build_pipeline; the /live stream "
+            "cannot capture the screen."
+        )
+        return ["sh", "-c", "echo 'no capture method (DISPLAY unset and no grim)' >&2; exit 1"]
 
     pipeline_script = r"""
 set -e
@@ -122,17 +133,12 @@ FRAME_DIR="/tmp/deckcast_frames"
 mkdir -p "$FRAME_DIR"
 rm -f "$FRAME_DIR"/*.png
 
-""" + ld_prefix + r"""
-
-# Video: capture frames using grim at ~20fps (background loop)
+# Video: capture frames at ~20fps (background loop).  Method: __CAP__
 (
   i=0
   while true; do
     FILE=$(printf "%s/frame_%05d.png" "$FRAME_DIR" $i)
-    env XDG_RUNTIME_DIR=/run/user/1000 \
-        WAYLAND_DISPLAY=wayland-0 \
-        HOME=/home/deck \
-      __GRIM__ "$FILE" 2>/dev/null || true
+    __CAP_CMD__ 2>/dev/null || true
     i=$((i+1))
     sleep 0.05
   done
@@ -140,26 +146,23 @@ rm -f "$FRAME_DIR"/*.png
 CAP_PID=$!
 
 # Audio + Video → H.264 (VA-API) + AAC → MPEG-TS → fragmented MP4
-env XDG_RUNTIME_DIR=/run/user/1000 \
-    WAYLAND_DISPLAY=wayland-0 \
-    HOME=/home/deck \
-  ffmpeg -loglevel warning \
-    -framerate 20 -i "$FRAME_DIR/frame_%05d.png" \
-    -f pulse -ac 2 -i 0 \
-    -vaapi_device /dev/dri/renderD128 \
-    -vf hwmap=derive_device=vaapi,scale_vaapi=format=nv12 \
-    -c:v h264_vaapi -bf 1 -c:a aac -b:a 128k \
-    -f mpegts pipe:1 | \
-  ffmpeg -loglevel warning -f mpegts -i pipe:0 \
-    -c copy -bsf:v h264_mp4toannexb \
-    -movflags frag_keyframe+empty_moov \
-    -max_muxing_queue_size 9999 \
-    -f mp4 pipe:1
+ffmpeg -loglevel warning \
+  -framerate 20 -i "$FRAME_DIR/frame_%05d.png" \
+  -f pulse -ac 2 -i 0 \
+  -vaapi_device /dev/dri/renderD128 \
+  -vf hwmap=derive_device=vaapi,scale_vaapi=format=nv12 \
+  -c:v h264_vaapi -bf 1 -c:a aac -b:a 128k \
+  -f mpegts pipe:1 | \
+ffmpeg -loglevel warning -f mpegts -i pipe:0 \
+  -c copy -bsf:v h264_mp4toannexb \
+  -movflags frag_keyframe+empty_moov \
+  -max_muxing_queue_size 9999 \
+  -f mp4 pipe:1
 
 # Cleanup
 kill $CAP_PID 2>/dev/null || true
 rm -rf "$FRAME_DIR"
-""".replace("__GRIM__", f"'{grim_safe}'")
+""".replace("__CAP__", cap_kind).replace("__CAP_CMD__", cap_cmd)
     return ["sh", "-c", pipeline_script]
 
 
@@ -170,11 +173,15 @@ def start_capture() -> Optional[subprocess.Popen]:
         log.error("ffmpeg not found on PATH; install it (e.g. `sudo apt install ffmpeg`)")
         return None
 
-    # Resolve (and, on first run, download) a working grim.  This is the one
-    # place the network is touched; it's a no-op once a grim is present.
+    # On the Deck the working capture method is x11grab (XWayland), which needs
+    # no grim at all — so we only resolve a grim as a *fallback* (for wlroots
+    # compositors where grim/wlr-screencopy works).  ensure_grim() is a no-op
+    # when a bundled/system grim is already present and does NOT touch the
+    # network in that case.
     grim_path = bin_fetch.ensure_grim()
     pipeline = _build_pipeline(grim_path)
-    log.info("Starting capture (grim=%s): %s", grim_path, " ".join(pipeline[:3]))
+    method = "x11grab" if os.environ.get("DISPLAY") else "grim"
+    log.info("Starting capture (method=%s, grim=%s): %s", method, grim_path, " ".join(pipeline[:3]))
     try:
         return subprocess.Popen(
             pipeline,
@@ -246,21 +253,14 @@ class _StreamHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/debug/frame":
-            # One-shot capture via grim (the Deck's fast Wayland capture path).
-            # bin_fetch resolves a working grim (system or downloaded) and
-            # capture_png() runs it with the right Wayland session env.
+            # One-shot capture.  On the Deck the working method is ffmpeg
+            # x11grab (XWayland); grim/wlr-screencopy is NOT served by KWin.
+            # capture_png_best() picks the best available method automatically.
             import tempfile
-            grim_path = bin_fetch.ensure_grim()
-            if not grim_path:
-                self._send_json(500, {
-                    "error": "grim not available",
-                    "hint": "no system grim and the first-run download failed",
-                })
-                return
-
+            grim_path = bin_fetch.ensure_grim()   # still resolves a grim for the fallback
             fd, out_path = tempfile.mkstemp(prefix="deckcast_frame_", suffix=".png")
             os.close(fd)
-            ok = bin_fetch.capture_png(grim_path, out_path, timeout=20)
+            ok = bin_fetch.capture_png_best(out_path, grim_path, timeout=20)
             png = None
             if ok:
                 try:
@@ -272,17 +272,18 @@ class _StreamHandler(BaseHTTPRequestHandler):
                 os.unlink(out_path)
 
             if png:
-                log.info("Debug frame: captured %d bytes via grim", len(png))
+                log.info("Debug frame: captured %d bytes", len(png))
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Content-Length", str(len(png)))
                 self.end_headers()
                 self.wfile.write(png)
             else:
-                log.warning("Debug frame: grim capture failed")
+                log.warning("Debug frame: capture failed (x11grab and grim both failed)")
                 self._send_json(500, {
                     "error": "screen capture failed",
-                    "hint": "grim could not produce a frame (is a Wayland session running?)",
+                    "hint": ("neither ffmpeg x11grab (XWayland) nor grim produced a frame "
+                             "(is an X/Wayland session running with DISPLAY set?)"),
                 })
             return
 

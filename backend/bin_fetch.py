@@ -381,3 +381,75 @@ def capture_png(grim_path: str, out_path: str, timeout: float = 8.0) -> bool:
         return True
     log.warning("capture_png: grim failed both ways. system: %s | bundled: %s", err, err2)
     return False
+
+
+# ------------------------------------------------------------------ #
+#  x11grab capture (the method that WORKS on the Steam Deck)
+# ------------------------------------------------------------------ #
+# The Deck runs KDE Plasma on Wayland (kwin_wayland) WITH XWayland running
+# (DISPLAY :0).  The Deck's compositor does NOT serve the wlr-screencopy
+# protocol that grim needs ("compositor doesn't support wlr-screencopy-
+# unstable-v1"), but XWayland's X server DOES accept ffmpeg's x11grab.  So on
+# the Deck the reliable capture path is: ffmpeg -f x11grab -i :0.0.  This is
+# verified working (produces a real PNG) on the user's Deck.
+
+def _x11_available() -> bool:
+    """True if ffmpeg is on PATH and an X display is set (XWayland running)."""
+    if not shutil.which("ffmpeg"):
+        return False
+    return bool(os.environ.get("DISPLAY"))
+
+
+def _run_x11grab(out_path: str, display: str | None = None,
+                 timeout: float = 8.0) -> tuple[bool, str]:
+    """Capture one full-screen PNG via ffmpeg x11grab (XWayland)."""
+    # DISPLAY is the form ":0" (colon + display number).  x11grab's input is
+    # "<display>.<screen>", i.e. ":0" -> ":0.0".  (Not ":0:0.0" — that would be
+    # a syntax error; the display number already carries the leading colon.)
+    display = display or os.environ.get("DISPLAY", ":0")
+    if not display.startswith(":"):
+        display = ":" + display
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-f", "x11grab",
+        "-video_size", "1280x800",       # the Deck's native resolution
+        "-framerate", "1",
+        "-i", f"{display}.0",
+        "-frames:v", "1",
+        "-y", out_path,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+        )
+    except FileNotFoundError:
+        return False, "ffmpeg not found"
+    except subprocess.TimeoutExpired:
+        return False, "x11grab timed out"
+    except Exception as e:
+        return False, str(e)
+    if proc.returncode != 0 or not os.path.exists(out_path):
+        return False, proc.stderr.decode(errors="replace")[:300]
+    return True, ""
+
+
+def capture_png_best(out_path: str, grim_path: str | None = None,
+                     timeout: float = 8.0) -> bool:
+    """Take one full-screen PNG using the best method available.
+
+    Order (chosen because this is what actually works on the Steam Deck):
+      1. ffmpeg x11grab (XWayland) — VERIFIED working on the Deck
+      2. grim (wlr-screencopy)    — works on wlroots compositors, but the
+                                     Deck's KWin does NOT serve that protocol
+    Returns True if a PNG was produced.
+    """
+    if _x11_available():
+        ok, err = _run_x11grab(out_path, timeout=timeout)
+        if ok:
+            return True
+        log.info("capture_png_best: x11grab failed (%s); trying grim", err)
+    if grim_path:
+        if capture_png(grim_path, out_path, timeout=timeout):
+            return True
+    log.warning("capture_png_best: all capture methods failed")
+    return False
