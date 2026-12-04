@@ -154,6 +154,23 @@ class TestX11Capture(unittest.TestCase):
         self.assertEqual(env.get("XAUTHORITY"), fake_xauth)
         os.unlink(out)
 
+    def test_xauth_path_finds_runtime_dir_cookie(self):
+        """The Deck stores the X cookie at /run/user/1000/xauth_XXXXXX (a
+        random-suffix temp file), NOT ~/.Xauthority.  _xauth_path() must
+        discover it via glob (verified on the user's Deck:
+        XAUTHORITY=/run/user/1000/xauth_JBwoSc)."""
+        import glob
+        fake = "/run/user/1000/xauth_ABC123"
+        with unittest.mock.patch.object(bf.os.path, "exists", return_value=False), \
+             unittest.mock.patch.object(glob, "glob", return_value=[fake]), \
+             unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(bf._xauth_path(), fake)
+
+    def test_xauth_path_prefers_env(self):
+        # An explicit XAUTHORITY in the env wins over any file discovery.
+        with unittest.mock.patch.dict(os.environ, {"XAUTHORITY": "/explicit/path"}):
+            self.assertEqual(bf._xauth_path(), "/explicit/path")
+
     def test_capture_png_best_prefers_x11grab(self):
         # When x11grab is available and succeeds, it must be used (not grim).
         import tempfile

@@ -416,20 +416,35 @@ def _xauth_path() -> str | None:
 
     The plugin's process env lacks XAUTHORITY (Decky launches non-interactively),
     so x11grab fails with 'Authorization required, but no authorization
-    protocol specified'.  On the Deck the cookie lives at the standard X11
-    location for the logged-in user.  Prefer an existing file; otherwise return
-    the conventional path (it may not exist on non-Deck Linux, which is fine —
-    the caller only uses it when DISPLAY is actually set on the Deck).
+    protocol specified'.  Where the cookie lives varies:
+      - classic X11:  ~/.Xauthority  (or /home/<user>/.Xauthority)
+      - the Deck:     /run/user/1000/xauth_XXXXXX  (a runtime-dir temp file,
+                      the suffix is random, so it must be discovered, not
+                      hardcoded — verified on the user's Deck:
+                      XAUTHORITY=/run/user/1000/xauth_JBwoSc)
+    Try an existing file in that order; return None if none is found.
     """
     if os.environ.get("XAUTHORITY"):
         return os.environ["XAUTHORITY"]
-    home = os.path.expanduser("~")
-    for cand in (
-        os.path.join(home, ".Xauthority"),
+
+    candidates = [
+        os.path.join(os.path.expanduser("~"), ".Xauthority"),
         "/home/deck/.Xauthority",
-    ):
+    ]
+    for cand in candidates:
         if os.path.exists(cand):
             return cand
+
+    # Deck: discover the runtime-dir cookie (/run/user/<uid>/xauth_XXXXXX).
+    # Glob the xauth_* pattern since the suffix is random.
+    import glob
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    search_dirs = [rt] if rt else ["/run/user/1000"]
+    for d in search_dirs:
+        for pat in (os.path.join(d, "xauth_*"), os.path.join(d, ".mutter-Xwaylandauth.*")):
+            hits = sorted(glob.glob(pat))
+            if hits:
+                return hits[0]
     return None
 
 
