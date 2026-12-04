@@ -161,9 +161,14 @@ def _latest_release_asset(ref: str | None = None) -> str | None:
     tag = ref or None
     if tag is None:
         try:
+            # No restrictive Accept header: on the Deck the combination of
+            # `application/vnd.github+json` with the unverified-TLS context
+            # made GitHub answer "406 Not Acceptable".  The bare JSON API is
+            # the same shape (we only read tag_name/assets), so omitting the
+            # custom Accept is both simpler and portable.  User-Agent is
+            # required by GitHub.
             with _urlopen(f"{_REPO}/releases",
-                          headers={"Accept": "application/vnd.github+json",
-                                  "User-Agent": "deckcast"},
+                          headers={"User-Agent": "deckcast"},
                           timeout=20) as resp:
                 releases = json.loads(resp.read().decode())
             # `releases` is a list, newest first, and includes prereleases.
