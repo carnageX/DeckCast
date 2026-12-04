@@ -96,13 +96,13 @@ def _build_pipeline(grim_path: str | None = None) -> list:
     # Deck's KWin does NOT serve the `wlr-screencopy` protocol that `grim`
     # needs, so grim fails with "compositor doesn't support wlr-screencopy-
     # unstable-v1".  What DOES work on the Deck (verified) is ffmpeg's
-    # `x11grab` against XWayland's X server (:0).  So the video source is an
-    # x11grab loop producing a PNG sequence; if x11grab is unavailable we fall
-    # back to a grim loop (for wlroots compositors that do serve the protocol).
-    display = os.environ.get("DISPLAY", ":0")
+    # `x11grab` against XWayland's X server.  Use x11grab ONLY when DISPLAY is
+    # actually set (the Deck's case: XWayland running on :0).  Do NOT default
+    # DISPLAY to ":0" — that would make the "no display" and "rejected" branches
+    # unreachable, and would point x11grab at a display that may not exist.
+    display = os.environ.get("DISPLAY") or ""
     if display and not display.startswith(":"):
         display = ":" + display   # x11grab wants ":N", not "N"
-    display = display or ""
 
     # Build the capture loop.  Prefer x11grab; fall back to grim.
     if display:
